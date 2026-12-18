@@ -48,6 +48,19 @@ pub const KernelDesc = extern struct {
     outputs: Span(Str),
 };
 
+/// A resident model plugin's trunk borrowed from the server's registry (`Host.borrow_trunk`):
+/// the caller forwards through `table` and `model` with `adapter_id` (0 = base) and calls
+/// `release(release_ctx)` when done (never `table.unload` or `table.free_parsed`).
+pub const BorrowedTrunk = extern struct {
+    size: u32 = @sizeOf(BorrowedTrunk),
+    table: ?*const model.ModelTable = null,
+    parsed: ?*const model.Parsed = null,
+    model: ?*anyopaque = null,
+    adapter_id: u64 = 0,
+    release_ctx: ?*anyopaque = null,
+    release: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
+};
+
 pub const Host = extern struct {
     size: u32 = @sizeOf(Host),
     version: u32 = version,
@@ -114,6 +127,12 @@ pub const Host = extern struct {
     /// executable alike. Read it through `formatClaimantOf`, which also answers null for a host older than this field.
     /// Any thread.
     format_claimant: ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable = null,
+
+    /// Borrow a resident `.ready` model plugin's trunk from the server's model registry (pinning its refcount until
+    /// `out.release(out.release_ctx)` is called). `model_dir` names the model directory on disk; optional
+    /// `adapter_alias` (empty = base) resolves a `--lora-module` alias to `out.adapter_id`. Read through
+    /// `borrowTrunkOf`, which also answers null for a host older than this field. Needs the server: null outside it.
+    borrow_trunk: ?*const fn (ctx: ?*anyopaque, model_dir: Str, adapter_alias: Str, out: *BorrowedTrunk) callconv(.c) Verdict = null,
 };
 
 /// `h.model_claimant`, or null where the host has none or predates it (its `size` ends before the field).
@@ -132,6 +151,12 @@ pub fn quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json:
 pub fn formatClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable {
     if (h.size < @offsetOf(Host, "format_claimant") + @sizeOf(@FieldType(Host, "format_claimant"))) return null;
     return h.format_claimant;
+}
+
+/// `h.borrow_trunk`, or null where the host has none or predates it (its `size` ends before the field).
+pub fn borrowTrunkOf(h: *const Host) @FieldType(Host, "borrow_trunk") {
+    if (h.size < @offsetOf(Host, "borrow_trunk") + @sizeOf(@FieldType(Host, "borrow_trunk"))) return null;
+    return h.borrow_trunk;
 }
 
 /// `h.ane`, or null where the host has none or predates it (its `size` ends before the field).
@@ -381,6 +406,24 @@ test "abi host: formatClaimantOf answers null for a host that predates the field
     try t.expect(formatClaimantOf(&h) == null);
 }
 
+test "abi host: borrowTrunkOf answers null for a host that predates the field or leaves it null" {
+    const t = std.testing;
+    const S = struct {
+        fn borrow(_: ?*anyopaque, _: Str, _: Str, _: *BorrowedTrunk) callconv(.c) Verdict {
+            return Verdict.refuse(.unsupported, "unused");
+        }
+    };
+    var h: Host = undefined;
+    h.size = @sizeOf(Host);
+    h.borrow_trunk = &S.borrow;
+    try t.expect(borrowTrunkOf(&h) == &S.borrow);
+    h.size = @offsetOf(Host, "borrow_trunk");
+    try t.expect(borrowTrunkOf(&h) == null);
+    h.size = @sizeOf(Host);
+    h.borrow_trunk = null;
+    try t.expect(borrowTrunkOf(&h) == null);
+}
+
 test "abi host: the table layouts are pinned (size first, offsets fixed, growth only at the end)" {
     const t = std.testing;
     if (@sizeOf(usize) != 8) return error.SkipZigTest;
@@ -392,18 +435,20 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
         .{ "gpu_context_lost", 88 }, .{ "kernel", 96 },          .{ "lever", 104 },
         .{ "counter", 112 },         .{ "memory_ceiling", 120 }, .{ "gpu", 128 },
         .{ "ane", 136 },             .{ "quant_claimant", 144 }, .{ "model_claimant", 152 },
-        .{ "format_claimant", 160 },
+        .{ "format_claimant", 160 }, .{ "borrow_trunk", 168 },
     };
     inline for (host_fields) |f| try t.expectEqual(f[1], @offsetOf(Host, f[0]));
-    try t.expectEqual(@as(usize, 168), @sizeOf(Host));
+    try t.expectEqual(@as(usize, 176), @sizeOf(Host));
     try t.expectEqual(host_fields.len, @typeInfo(Host).@"struct".field_names.len);
+    try t.expectEqual(@as(usize, 0), @offsetOf(BorrowedTrunk, "size"));
+    try t.expectEqual(@as(usize, 56), @sizeOf(BorrowedTrunk));
 
     const gpu_fields = [_]struct { []const u8, usize }{
         .{ "size", 0 },              .{ "version", 4 },       .{ "ctx", 8 },
         .{ "event_metal", 16 },      .{ "event_host", 24 },   .{ "wait", 32 },
         .{ "signal", 40 },           .{ "event_set", 48 },    .{ "event_value", 56 },
         .{ "event_stats", 64 },      .{ "alloc_uninit", 72 }, .{ "launch", 80 },
-        .{ "buffer_addresses", 88 }, .{ "alias", 96 },       .{ "command_buffer_limits", 104 },
+        .{ "buffer_addresses", 88 }, .{ "alias", 96 },        .{ "command_buffer_limits", 104 },
         .{ "row_qmv", 112 },
     };
     inline for (gpu_fields) |f| try t.expectEqual(f[1], @offsetOf(HostGpu, f[0]));
@@ -412,13 +457,13 @@ test "abi host: the table layouts are pinned (size first, offsets fixed, growth 
     try t.expectEqual(gpu_fields.len, @typeInfo(HostGpu).@"struct".field_names.len);
 
     const ane_fields = [_][]const u8{
-        "size",                    "version",                      "ctx",                    "program_create",
-        "program_free",            "program_procedure",            "program_io_count",       "program_io",
-        "program_compile_seconds", "program_cache_hit",            "surface_create",         "surface_release",
-        "request_create",          "request_eval",                 "request_free",           "plane_create",
-        "plane_free",              "plane_base",                   "bank_create",            "bank_free",
-        "bank_add_swiglu",         "bank_add_gdn",                 "bank_finish",            "bank_program_free",
-        "bank_program_input",      "bank_program_output",          "bank_program_eval",      "bank_program_compile_seconds",
+        "size",                    "version",             "ctx",               "program_create",
+        "program_free",            "program_procedure",   "program_io_count",  "program_io",
+        "program_compile_seconds", "program_cache_hit",   "surface_create",    "surface_release",
+        "request_create",          "request_eval",        "request_free",      "plane_create",
+        "plane_free",              "plane_base",          "bank_create",       "bank_free",
+        "bank_add_swiglu",         "bank_add_gdn",        "bank_finish",       "bank_program_free",
+        "bank_program_input",      "bank_program_output", "bank_program_eval", "bank_program_compile_seconds",
         "bank_program_cache_hit",  "resident",
     };
     inline for (ane_fields, 0..) |f, i| try t.expectEqual(if (i < 2) i * 4 else (i - 1) * 8, @offsetOf(HostAne, f));

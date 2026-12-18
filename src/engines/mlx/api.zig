@@ -59,6 +59,7 @@ pub const table: host.Api = .{
     .cluster_json = configure_mod.clusterJson,
     .cluster_active = distributed.isActive,
     .plugin_stub = pluginStub,
+    .plugin_trunk = pluginTrunk,
     .gauges = configure_mod.gauges,
     .run_offline = @import("offline.zig").run,
     .cluster_worker = clusterWorker,
@@ -85,6 +86,15 @@ fn pluginStub(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json:
     return @import("plugin/config.zig").stubOf(local(io), a, model_dir, raw_json);
 }
 
+fn pluginTrunk(lm: *const LoadedModel, out: *host.PluginTrunk) bool {
+    const xfm = lm.transformer orelse return false;
+    const bound = xfm.plugin orelse return false;
+    const cfg = lm.config orelse return false;
+    const p = cfg.plugin orelse return false;
+    out.* = .{ .table = bound.table, .parsed = &p.parsed, .model = bound.model };
+    return true;
+}
+
 fn clusterWorker(io: std.Io, gpa: std.mem.Allocator, args: []const []const u8) ?[]const u8 {
     @import("modules/call.zig").call("cluster_worker", .{ local(io), gpa, args }) catch |e| return @errorName(e);
     return null;
@@ -96,7 +106,7 @@ fn clusterProbe(io: std.Io, args: []const []const u8) ?[]const u8 {
 }
 
 fn clusterConnect(io: std.Io, gpa: std.mem.Allocator, coordinator: []const u8, device: []const u8, mode: u8, model: []const u8, split: ?u32, size: u32, join_timeout_s: ?u32) ?[]const u8 {
-    distributed.connect(local(io), gpa, .{ .rank = 0, .size = size, .coordinator = coordinator, .device = device }, @enumFromInt(mode), model, split, join_timeout_s) catch |e| return @errorName(e);
+    distributed.connect(local(io), gpa, .{ .rank = 0, .size = size, .coordinator = coordinator, .device = device }, @fromBackingInt(@intCast(mode)), model, split, join_timeout_s) catch |e| return @errorName(e);
     return null;
 }
 

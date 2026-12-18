@@ -71,6 +71,8 @@ pub const Api = struct {
     cluster_active: *const fn () bool,
     /// The serving plugin's stub parse of the pack at a dir (discovery); null when no plugin serves it.
     plugin_stub: *const fn (std.Io, std.mem.Allocator, []const u8, []const u8) ?PluginStub,
+    /// The serving plugin's live table, parsed config, and model handle behind a `.ready` MLX model.
+    plugin_trunk: *const fn (*const LoadedModel, *PluginTrunk) bool,
     gauges: *const fn (*Gauges) void,
     /// The Thunderbolt cluster: `mlx-serve dist-worker`, `dist-probe`, and the host side's `--dist` connect
     /// (`mode` is the cluster's `Mode` tag; `size` Macs in the group, rank 0 included; `join_timeout_s` how long the
@@ -111,6 +113,13 @@ pub const Offline = struct {
 
 /// What discovery reads of a served pack: the stub parse's shell and caps.
 pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false };
+
+/// Live plugin trunk handles behind a `.ready` `LoadedModel` (for `Host.borrow_trunk`).
+pub const PluginTrunk = struct {
+    table: *const abi_plugin.ModelTable,
+    parsed: *const abi_plugin.Parsed,
+    model: *anyopaque,
+};
 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {

@@ -224,6 +224,11 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
+    .plugin_trunk = struct {
+        fn call(_: *const LoadedModel, _: *host_mlx.PluginTrunk) bool {
+            unreached();
+        }
+    }.call,
     .gauges = struct {
         fn call(_: *host_mlx.Gauges) void {
             unreached();

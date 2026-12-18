@@ -11,6 +11,7 @@ const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");
 const residual_norm = @import("../../../sdk/blocks/norms/residual_norm.zig");
 const layered = @import("../../../engines/mlx/batched/layered.zig");
 const Trunk = @import("../trunk.zig").Trunk;
+const lora_state = @import("lora_state.zig");
 const MAX_BATCH_ROWS = layered.MAX_BATCH_ROWS;
 const ForwardCtx = @import("../../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../../engines/mlx/kv/cache.zig").KVCache;
@@ -81,6 +82,7 @@ pub fn gatedFullAttnProjected(
     const flat_shape = [_]c_int{ batch, seq_len, h_count * hd };
 
     // Q, K, V projections: one joined matmul where the loader built it.
+    const ll = self.layerLora(layer);
     var joined: [3]mlx.mlx_array = @splat(.{ .ctx = null });
     defer for (joined) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
@@ -92,16 +94,22 @@ pub fn gatedFullAttnProjected(
             p.* = mlx.mlx_array_new();
             try fa.qkv.part(p, all, i, self.s);
         }
+        if (ll) |l| {
+            try lora_state.addLinearDelta(&joined[0], x, l.attn_q, self.s);
+            try lora_state.addLinearDelta(&joined[1], x, l.attn_k, self.s);
+            try lora_state.addLinearDelta(&joined[2], x, l.attn_v, self.s);
+        }
         if (!decode_fused.attn_qkv_joined_engaged) {
             decode_fused.attn_qkv_joined_engaged = true;
             log.info("[attn] joined q|k|v engaged: rows={d}\n", .{batch * seq_len});
         }
     }
     const own = projected == null and joined[0].ctx == null;
-    const q_proj = if (projected) |values| values.q else if (!own) joined[0] else try self.attnProj(x, fa.q_w, fa.q_s, fa.q_b, batch == 1 and !is_prefill, layer);
+    var q_proj = if (projected) |values| values.q else if (!own) joined[0] else try self.attnProj(x, fa.q_w, fa.q_s, fa.q_b, batch == 1 and !is_prefill, layer);
     defer if (own) {
         _ = mlx.mlx_array_free(q_proj);
     };
+    if (own) if (ll) |l| try lora_state.addLinearDelta(&q_proj, x, l.attn_q, self.s);
 
     // With output gate: q_proj outputs [B, S, 2*H*D], split into queries + gate
     // Without: q_proj outputs [B, S, H*D], used directly as queries
@@ -139,14 +147,16 @@ pub fn gatedFullAttnProjected(
         try mlx.check(mlx.mlx_reshape(&queries, q_proj, &q_shape, 4, self.s));
     }
 
-    const k_proj = if (projected) |values| values.k else if (!own) joined[1] else try self.attnProj(x, fa.k_w, fa.k_s, fa.k_b, batch == 1 and !is_prefill, layer);
+    var k_proj = if (projected) |values| values.k else if (!own) joined[1] else try self.attnProj(x, fa.k_w, fa.k_s, fa.k_b, batch == 1 and !is_prefill, layer);
     defer if (own) {
         _ = mlx.mlx_array_free(k_proj);
     };
-    const v_proj = if (projected) |values| values.v else if (!own) joined[2] else try self.attnProj(x, fa.v_w, fa.v_s, fa.v_b, batch == 1 and !is_prefill, layer);
+    if (own) if (ll) |l| try lora_state.addLinearDelta(&k_proj, x, l.attn_k, self.s);
+    var v_proj = if (projected) |values| values.v else if (!own) joined[2] else try self.attnProj(x, fa.v_w, fa.v_s, fa.v_b, batch == 1 and !is_prefill, layer);
     defer if (own) {
         _ = mlx.mlx_array_free(v_proj);
     };
+    if (own) if (ll) |l| try lora_state.addLinearDelta(&v_proj, x, l.attn_v, self.s);
 
     const kv_shape = [_]c_int{ batch, seq_len, kv_h, hd };
     var k_r = mlx.mlx_array_new();
@@ -430,6 +440,13 @@ pub fn gatedFullAttnProjected(
     return self.gatedAttnTail(attn_out, gate, fa, flat_shape, batch, is_prefill, layer, skip_output);
 }
 
+fn attnOutProj(self: *Trunk, x: mlx.mlx_array, fa: *const FullAttnWeights, decode_shape: bool, layer: u32) !mlx.mlx_array {
+    var y = try self.attnProj(x, fa.o_w, fa.o_s, fa.o_b, decode_shape, layer);
+    errdefer _ = mlx.mlx_array_free(y);
+    if (self.layerLora(layer)) |l| try lora_state.addLinearDelta(&y, x, l.attn_o, self.s);
+    return y;
+}
+
 /// Shared tail of `gatedFullAttnWith`: transpose the attention output back
 /// to [B,S,H,D], apply the optional sigmoid output gate, flatten, project.
 /// One copy so the batched-decode branch cannot drift from the serial one.
@@ -461,7 +478,7 @@ pub fn gatedAttnTail(
             defer _ = mlx.mlx_array_free(gated);
             try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
             if (skip_output) return standinRef(gated);
-            return self.attnProj(gated, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer);
+            return attnOutProj(self, gated, fa, batch == 1 and !is_prefill, layer);
         }
     }
     if (self.config.attn_output_gate) {
@@ -475,14 +492,14 @@ pub fn gatedAttnTail(
         defer _ = mlx.mlx_array_free(gated);
         try mlx.check(mlx.mlx_reshape(&gated, gated_4d, &flat_shape, 3, self.s));
         if (skip_output) return standinRef(gated);
-        return self.attnProj(gated, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer);
+        return attnOutProj(self, gated, fa, batch == 1 and !is_prefill, layer);
     }
 
     var attn_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(attn_flat);
     try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, self.s));
     if (skip_output) return standinRef(attn_flat);
-    return self.attnProj(attn_flat, fa.o_w, fa.o_s, fa.o_b, batch == 1 and !is_prefill, layer);
+    return attnOutProj(self, attn_flat, fa, batch == 1 and !is_prefill, layer);
 }
 
 /// Multi-row variant for the hd-256 fused path at verify widths: one

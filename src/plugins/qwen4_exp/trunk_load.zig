@@ -32,6 +32,7 @@ const ternaryKernelCandidate = @import("../../sdk/quant/ternary.zig").ternaryKer
 const firstNonTernaryBias = @import("../../sdk/quant/ternary.zig").firstNonTernaryBias;
 const plugin_abi = @import("../../abi/plugin.zig");
 const outside_mod = @import("outside.zig");
+const lora_state = @import("trunk/lora_state.zig");
 const headPrefix = @import("mtp.zig").headPrefix;
 
 /// A config field or bound weight the trunk's forward never reads (its arms are another family's), named; null when
@@ -73,13 +74,15 @@ pub const Options = struct {
     kv_bits: u64 = 16,
     /// Resident bytes reserved for opt-in W8A8 prefill copies built immediately after trunk load.
     w8a8_extra_bytes: u64 = 0,
+    /// Resident bytes reserved for launch LoRA adapters (`--lora` / `--lora-module`).
+    lora_extra_bytes: u64 = 0,
 };
 
 /// Resident weight bytes billed to `ple_gpu.load`: include the opt-in W8A8 prefill bank on a
-/// single Mac (`w8a8.Bank.init` refuses distributed ranks).
-fn pleGpuModelBytes(config: *const model.ModelConfig, weights_bytes: usize, w8a8_extra_bytes: u64) u64 {
+/// single Mac (`w8a8.Bank.init` refuses distributed ranks) and any resident LoRA adapters.
+fn pleGpuModelBytes(config: *const model.ModelConfig, weights_bytes: usize, w8a8_extra_bytes: u64, lora_extra_bytes: u64) u64 {
     const w8a8_extra = if (config.dist_span != null or config.dist_shard != null) 0 else w8a8_extra_bytes;
-    return @as(u64, weights_bytes) +| w8a8_extra;
+    return @as(u64, weights_bytes) +| w8a8_extra +| lora_extra_bytes;
 }
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
@@ -264,6 +267,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         log.info("Eval all weights, a layer at a time: {d}ms\n", .{eval_ms});
     }
 
+    var lora_set = if (opts.ctx) |c| try lora_state.loadLaunchAdapters(io, a, c.model_dir.slice(), config) else lora_state.Qwen4LoraSet{ .allocator = a };
+    errdefer lora_set.deinit();
+
     // The module-owned n-gram hash + mmapped table.
     // The `0` is the PLE's ordinal among the config's injection points, not `ple_layer_idx`.
     try checkQsaCompressRatio(config.indexer_compress_ratio);
@@ -290,7 +296,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         _ = mlx.mlx_get_active_memory(&weights_bytes);
         // A pipeline rank without the PLE layer never reads the table; every tensor rank runs the whole trunk.
         if (config.pleLocalLayer() != null) {
-            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, pleGpuModelBytes(config, weights_bytes, opts.w8a8_extra_bytes), ple_gpu.autoCtxRoom(config, opts.kv_bits));
+            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, pleGpuModelBytes(config, weights_bytes, opts.w8a8_extra_bytes, opts.lora_extra_bytes), ple_gpu.autoCtxRoom(config, opts.kv_bits));
             if (st.gpu == null) table.calibrateArm();
             // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
             if (st.gpu == null or table.embedded == null) table.startWarm();
@@ -298,7 +304,8 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
     }
     // A pipeline split's head would read the last layer's stream, which lives on the worker; a tensor worker's
     // recurrent state follows rank 0 only forward, so a rejected draft would leave it past rank 0's.
-    var head = if (config.dist_span != null or config.dist_shard != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
+    // A single `--lora` adapter adapts every request, so skip loading the unadapted MTP head.
+    var head = if (config.dist_span != null or config.dist_shard != null or lora_set.single != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
     errdefer if (head) |*h| h.deinit(a);
     if (ext) |o| {
         if (head) |*h| if (h.layer.mlp == .moe) {
@@ -347,6 +354,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .qwen4_mixer = mixer,
         .qwen4 = st,
         .qwen4_mtp = head,
+        .lora = lora_set,
         .ones_hidden = ones_hidden,
         .one = weights_util.bf16Scalar(1.0, s),
         .rms_eps_arr = mlx.mlx_array_new_float(config.rms_norm_eps),
@@ -542,21 +550,23 @@ test "qwen4_exp trunk: pleGpuModelBytes bills w8a8 bank on single Mac and zeroes
         .page = 16384,
         .max_buffer = 64 * gib,
         .working_set = 86 * gib,
-        .model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.linears)),
+        .model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.linears), 0),
         .ram_total = 128 * gib,
         .ctx_room = 3 * gib,
     };
     try testing.expectEqual(ple_gpu.Arm.gpu, ple_gpu.chooseArm(.auto, 8, 16384, table_len, budget_linears));
 
     var budget_experts = budget_linears;
-    budget_experts.model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.experts));
+    budget_experts.model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.experts), 0);
     try testing.expectEqual(ple_gpu.Arm.low_memory, ple_gpu.chooseArm(.auto, 8, 16384, table_len, budget_experts));
+
+    try testing.expectEqual(@as(u64, base_weights + 512 * (1 << 20)), pleGpuModelBytes(&base_cfg, base_weights, 0, 512 * (1 << 20)));
 
     var span_cfg = base_cfg;
     span_cfg.dist_span = .{ .start = 0, .end = 20, .total = 40 };
-    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&span_cfg, base_weights, w8.resident(.experts)));
+    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&span_cfg, base_weights, w8.resident(.experts), 0));
 
     var shard_cfg = base_cfg;
     shard_cfg.dist_shard = .{ .rank = 0, .size = 2 };
-    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&shard_cfg, base_weights, w8.resident(.experts)));
+    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&shard_cfg, base_weights, w8.resident(.experts), 0));
 }

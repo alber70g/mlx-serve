@@ -481,7 +481,6 @@ pub const LoadedModel = struct {
             self.config = null;
         }
     }
-
 };
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -793,6 +792,20 @@ pub const ModelRegistry = struct {
             if (std.fs.path.dirname(dir)) |repo| if (self.peekByPath(repo)) |e| if (self.folderServes(e.path, path)) return e;
         };
         return null;
+    }
+
+    /// Pin an already-`.ready` entry matching `path` (by spelling or realpath) under `mutex`,
+    /// incrementing its refcount so it cannot be evicted until the caller calls `release(lm)`.
+    /// Returns null if no matching `.ready` entry exists.
+    pub fn pinReadyByPath(self: *ModelRegistry, path: []const u8) ?*LoadedModel {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real = model_discovery.realPathInto(self.io, path, &buf);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const e = self.findDirLocked(path, real) orelse return null;
+        if (e.state != .ready) return null;
+        _ = e.refcount.fetchAdd(1, .acq_rel);
+        return e;
     }
 
     fn folderServes(self: *ModelRegistry, folder: []const u8, file: []const u8) bool {

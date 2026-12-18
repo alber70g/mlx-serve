@@ -29,6 +29,11 @@ pub const Trunk = struct {
     next_slot: u32 = 0,
     /// The load's settings (`LoadCtx.settings_json`): `{"int8_prefill":false}` keeps a readout off the lossy arm.
     settings_json: []const u8 = "{}",
+    /// Default per-request LoRA adapter id (`Forward.adapter_id`, 0 = base); populated by `borrowVia`.
+    adapter_id: u64 = 0,
+    /// Borrowed trunk release hook (`Host.borrow_trunk`): when non-null, `close` calls this instead of `unload`/`free_parsed`.
+    borrowed_release_ctx: ?*anyopaque = null,
+    borrowed_release: ?*const fn (ctx: ?*anyopaque) callconv(.c) void = null,
 
     /// The pack at `dir` parsed by the one of `tables` that claims it (as the registry picks), `overrides`
     /// deep-merged into its config.json first; `load` loads it.
@@ -104,8 +109,45 @@ pub const Trunk = struct {
         self.s = s;
     }
 
-    /// Unloads the model (`loaded`: `load` returned) and frees the parse.
+    /// Borrow an already-resident `.ready` plugin trunk from the server's registry (`Host.borrow_trunk`),
+    /// pinning its refcount until `close`. `adapter_alias` (empty = base) resolves a `--lora-module` alias
+    /// onto `Trunk.adapter_id`. Returns `error.HostHasNoBorrowTrunk` when the host predates or omits the hook.
+    pub fn borrowVia(host: *const host_abi.Host, model_dir: []const u8, adapter_alias: []const u8, s: mlx.mlx_stream) !Trunk {
+        const borrow = host_abi.borrowTrunkOf(host) orelse return error.HostHasNoBorrowTrunk;
+        var b: host_abi.BorrowedTrunk = .{};
+        if (!borrow(host.ctx, .of(model_dir), .of(adapter_alias), &b).isOk()) return error.TrunkBorrowFailed;
+        const tbl = b.table orelse {
+            if (b.release) |rel| rel(b.release_ctx);
+            return error.TrunkBorrowFailed;
+        };
+        const parsed_ptr = b.parsed orelse {
+            if (b.release) |rel| rel(b.release_ctx);
+            return error.TrunkBorrowFailed;
+        };
+        const mdl = b.model orelse {
+            if (b.release) |rel| rel(b.release_ctx);
+            return error.TrunkBorrowFailed;
+        };
+        return .{
+            .table = tbl,
+            .parsed = parsed_ptr.*,
+            .model = mdl,
+            .s = s,
+            .kv_step = parsed_ptr.cache.ssm_state.entries == 0,
+            .adapter_id = b.adapter_id,
+            .borrowed_release_ctx = b.release_ctx,
+            .borrowed_release = b.release,
+        };
+    }
+
+    /// Unloads the model (`loaded`: `load` returned) and frees the parse — or releases a borrowed trunk.
     pub fn close(self: *Trunk, loaded: bool) void {
+        if (self.borrowed_release) |rel| {
+            rel(self.borrowed_release_ctx);
+            self.borrowed_release = null;
+            self.borrowed_release_ctx = null;
+            return;
+        }
         if (loaded) self.table.unload(self.model);
         self.table.free_parsed(&self.parsed);
     }
@@ -131,6 +173,8 @@ pub const Trunk = struct {
         media: Array = .{ .ctx = null },
         /// `Forward.bidirectional`: a prompt from an empty cache whose full-attention layers read every row.
         bidirectional: bool = false,
+        /// Per-step override for `Forward.adapter_id` (0 = use `Trunk.adapter_id`).
+        adapter_id: u64 = 0,
     };
 
     /// One forward of `ids` (`[1, rows]`) after what `cache` holds: the hidden rows `[1, rows, hidden]` (or the
@@ -166,6 +210,7 @@ pub const Trunk = struct {
             .mask_add = .{ .ctx = step.mask_add.ctx },
             .mask_add_global_only = step.mask_add_global_only,
             .media = .{ .ctx = step.media.ctx },
+            .adapter_id = if (step.adapter_id != 0) step.adapter_id else self.adapter_id,
             .bidirectional = step.bidirectional,
         };
         var out: abi.ForwardOut = .{ .captured = &captured };
@@ -274,3 +319,58 @@ pub const Cache = struct {
         return r;
     }
 };
+
+test "Trunk.borrowVia: adopts borrowed table/adapter_id and calls release without unloading" {
+    const testing = std.testing;
+    const S = struct {
+        var unloaded: usize = 0;
+        var freed_parsed: usize = 0;
+        var released: usize = 0;
+        var dummy_model: u8 = 0;
+        var dummy_parsed: abi.Parsed = .{};
+
+        fn fakeUnload(_: *anyopaque) callconv(.c) void {
+            unloaded += 1;
+        }
+        fn fakeFreeParsed(_: *abi.Parsed) callconv(.c) void {
+            freed_parsed += 1;
+        }
+        fn fakeRelease(_: ?*anyopaque) callconv(.c) void {
+            released += 1;
+        }
+        fn fakeBorrow(_: ?*anyopaque, _: common.Str, _: common.Str, out: *host_abi.BorrowedTrunk) callconv(.c) common.Verdict {
+            out.* = .{
+                .table = &fake_table,
+                .parsed = &dummy_parsed,
+                .model = &dummy_model,
+                .adapter_id = 0xdead_beef,
+                .release_ctx = &dummy_model,
+                .release = fakeRelease,
+            };
+            return .ok;
+        }
+        var fake_table: abi.ModelTable = blk: {
+            var tbl: abi.ModelTable = undefined;
+            tbl.unload = fakeUnload;
+            tbl.free_parsed = fakeFreeParsed;
+            break :blk tbl;
+        };
+    };
+    S.unloaded = 0;
+    S.freed_parsed = 0;
+    S.released = 0;
+    var h: host_abi.Host = undefined;
+    h.size = @sizeOf(host_abi.Host);
+    h.ctx = null;
+    h.borrow_trunk = S.fakeBorrow;
+    var tr = try Trunk.borrowVia(&h, "/fake/model", "clef2", .{ .ctx = null });
+    try testing.expectEqual(@as(u64, 0xdead_beef), tr.adapter_id);
+    try testing.expectEqual(@as(*anyopaque, &S.dummy_model), tr.model);
+    tr.close(true);
+    try testing.expectEqual(@as(usize, 1), S.released);
+    try testing.expectEqual(@as(usize, 0), S.unloaded);
+    try testing.expectEqual(@as(usize, 0), S.freed_parsed);
+    // Second close is a safe no-op for a borrowed trunk.
+    tr.close(true);
+    try testing.expectEqual(@as(usize, 1), S.released);
+}

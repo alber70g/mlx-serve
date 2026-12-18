@@ -40,6 +40,19 @@ const loopGuardTick = @import("loop_stop.zig").loopGuardTick;
 
 var kv_skew_split_logged: bool = false; // one-shot log guard
 
+/// Sort comparator partitioning batchable decode slots by `(slot.model, slot.ctx.adapter_id)`
+/// so each batched forward sees one homogeneous adapter (`driver.zig` `batchAdapter`).
+pub fn batchSlotLessThan(_: void, a: *Slot, b: *Slot) bool {
+    const am = @intFromPtr(a.model);
+    const bm = @intFromPtr(b.model);
+    if (am != bm) return am < bm;
+    return a.ctx.adapter_id < b.ctx.adapter_id;
+}
+
+pub fn sameBatchGroup(a: *const Slot, b: *const Slot) bool {
+    return a.model == b.model and a.ctx.adapter_id == b.ctx.adapter_id;
+}
+
 /// The serial step's per-tick guards for a row joining a batched group. True = the row sits this tick out:
 /// its guard spent the tick, or failed this row alone; a latched MLX error still ends the tick.
 fn guardSpentTick(sch: *Scheduler, s: *Slot) !bool {
@@ -152,7 +165,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
             var j = i + 1;
             while (j < mtp_n and mtp_buf[j].model == mtp_buf[i].model) j += 1;
             var plain_same: usize = 0;
-            for (batchable_buf[0..batchable_n]) |bs| if (bs.model == mtp_buf[i].model) {
+            for (batchable_buf[0..batchable_n]) |bs| if (sameBatchGroup(bs, mtp_buf[i])) {
                 plain_same += 1;
             };
             if ((j - i) + plain_same >= mtpCrowdThresholdFor(mtp_buf[i]) and batchable_n + (j - i) <= batchable_buf.len) {
@@ -185,19 +198,14 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         return;
     }
 
-    // Group batchable slots by model pointer (in-place partition by sort).
-    // The order of slots within a model doesn't matter for batched decode;
-    // we only need contiguous runs per model.
-    std.sort.pdq(*Slot, batchable_buf[0..batchable_n], {}, struct {
-        fn lt(_: void, a: *Slot, b: *Slot) bool {
-            return @intFromPtr(a.model) < @intFromPtr(b.model);
-        }
-    }.lt);
+    // Group batchable slots by (model pointer, adapter_id) so every batched forward carries
+    // one model and one adapter_id (`driver.zig` `batchAdapter` asserts homogeneity).
+    std.sort.pdq(*Slot, batchable_buf[0..batchable_n], {}, batchSlotLessThan);
 
     var start: usize = 0;
     while (start < batchable_n) {
         var end = start + 1;
-        while (end < batchable_n and batchable_buf[end].model == batchable_buf[start].model) end += 1;
+        while (end < batchable_n and sameBatchGroup(batchable_buf[start], batchable_buf[end])) end += 1;
         var group = batchable_buf[start..end];
         // Cap the group by padding waste: the batched kernel pads every slot's
         // KV to the longest in the group, so one long-context stream would make
@@ -652,4 +660,50 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         try testing.expect(bound.fired);
         try testing.expectEqual(.errored, slot.state);
     }
+}
+
+test "batchSlotLessThan and sameBatchGroup partition mixed adapter_id slots into homogeneous decode batches" {
+    var m1: model_registry_mod.LoadedModel = undefined;
+    var m2: model_registry_mod.LoadedModel = undefined;
+    var slots: [6]Slot = undefined;
+    const specs = [_]struct { m: *model_registry_mod.LoadedModel, ad: u64 }{
+        .{ .m = &m1, .ad = 42 },
+        .{ .m = &m2, .ad = 7 },
+        .{ .m = &m1, .ad = 0 },
+        .{ .m = &m1, .ad = 42 },
+        .{ .m = &m1, .ad = 99 },
+        .{ .m = &m1, .ad = 0 },
+    };
+    var ptrs: [6]*Slot = undefined;
+    for (&slots, specs, 0..) |*s, sp, i| {
+        s.model = sp.m;
+        s.ctx.adapter_id = sp.ad;
+        ptrs[i] = s;
+    }
+    std.sort.pdq(*Slot, &ptrs, {}, batchSlotLessThan);
+
+    var groups: usize = 0;
+    var counts: [4]usize = undefined;
+    var start: usize = 0;
+    while (start < ptrs.len) {
+        var end = start + 1;
+        while (end < ptrs.len and sameBatchGroup(ptrs[start], ptrs[end])) end += 1;
+        for (ptrs[start..end]) |s| {
+            try testing.expectEqual(ptrs[start].model, s.model);
+            try testing.expectEqual(ptrs[start].ctx.adapter_id, s.ctx.adapter_id);
+        }
+        counts[groups] = end - start;
+        groups += 1;
+        start = end;
+    }
+    try testing.expectEqual(@as(usize, 4), groups);
+    // Regardless of pointer ordering between m1 and m2, m1 yields groups of sizes {2, 2, 1} and m2 yields {1}.
+    var sum: usize = 0;
+    var twos: usize = 0;
+    for (counts[0..groups]) |c| {
+        sum += c;
+        if (c == 2) twos += 1;
+    }
+    try testing.expectEqual(@as(usize, 6), sum);
+    try testing.expectEqual(@as(usize, 2), twos);
 }

@@ -1009,3 +1009,230 @@ test "qwen4_exp served: a quantized pack with dense BF16 attention loads and dec
     try testing.expectEqual(run.tokens.len, run.n);
     for (run.tokens) |t| try testing.expect(t < fixture.vocab);
 }
+
+// ── Per-request quantized Q8 LoRA adapters (`Forward.adapter_id`) ──
+
+fn putQ8Matrix(t: *@import("../../sdk/testing/tensors.zig").Tensors, comptime stem: []const u8, args: anytype, lead: []const u64, out_dim: u64, in_dim: u64, gs: u64, scale: f32) !void {
+    var wsh: [3]u64 = undefined;
+    var ssh: [3]u64 = undefined;
+    @memcpy(wsh[0..lead.len], lead);
+    @memcpy(ssh[0..lead.len], lead);
+    wsh[lead.len] = out_dim;
+    wsh[lead.len + 1] = in_dim / 4;
+    ssh[lead.len] = out_dim;
+    ssh[lead.len + 1] = in_dim / gs;
+    const nd = lead.len + 2;
+    try t.words(stem ++ ".weight", args, wsh[0..nd]);
+    try t.fill(stem ++ ".scales", args, ssh[0..nd], .BF16, scale / 128.0);
+    try t.fill(stem ++ ".biases", args, ssh[0..nd], .BF16, -scale);
+}
+
+fn writeSyntheticQ8Adapter(io: std.Io, a: std.mem.Allocator, dir: *testing.TmpDir) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const Tensors = @import("../../sdk/testing/tensors.zig").Tensors;
+    var t = Tensors.init(aa, 0xc1ef_2026);
+    const R: u64 = 32;
+    const H: u64 = 64;
+    const E: u64 = 4;
+    const I: u64 = 32;
+    // Layer 0 (GDN + MoE): 2D Q8 LoRA, dense Q8 deltas for in_proj_a/b, shared expert, 3D Shared-A gs=32 routed experts.
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A", .{}, &.{}, R, H, 64, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.in_proj_qkv.lora_B", .{}, &.{}, 256, R, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.in_proj_z.lora_A", .{}, &.{}, R, H, 64, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.in_proj_z.lora_B", .{}, &.{}, 128, R, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.out_proj.lora_A", .{}, &.{}, R, 128, 64, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.out_proj.lora_B", .{}, &.{}, H, R, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.in_proj_a.delta", .{}, &.{}, 4, H, 64, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.linear_attn.in_proj_b.delta", .{}, &.{}, 4, H, 64, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.shared_expert.gate_proj.lora_A", .{}, &.{}, R, H, 64, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.shared_expert.gate_proj.lora_B", .{}, &.{}, I, R, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.shared_expert.up_proj.lora_A", .{}, &.{}, R, H, 64, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.shared_expert.up_proj.lora_B", .{}, &.{}, I, R, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.shared_expert.down_proj.lora_A", .{}, &.{}, R, I, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.shared_expert.down_proj.lora_B", .{}, &.{}, H, R, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.experts.gate_up_proj.lora_A", .{}, &.{}, R, H, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.experts.gate_up_proj.lora_B", .{}, &.{E}, 2 * I, R, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.experts.down_proj.lora_A", .{}, &.{}, R, I, 32, 0.25);
+    try putQ8Matrix(&t, "model.language_model.layers.0.mlp.experts.down_proj.lora_B", .{}, &.{E}, H, R, 32, 0.25);
+    // Layer 1 (QSA full attention + MoE): 2D Q8 Q/K/V/O + 3D Shared-A routed experts via switch_mlp alias.
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.q_proj.lora_A", .{}, &.{}, R, H, 64, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.q_proj.lora_B", .{}, &.{}, 256, R, 32, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.k_proj.lora_A", .{}, &.{}, R, H, 64, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.k_proj.lora_B", .{}, &.{}, 64, R, 32, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.v_proj.lora_A", .{}, &.{}, R, H, 64, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.v_proj.lora_B", .{}, &.{}, 64, R, 32, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.o_proj.lora_A", .{}, &.{}, R, 128, 64, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.self_attn.o_proj.lora_B", .{}, &.{}, H, R, 32, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.mlp.switch_mlp.gate_up_proj.lora_A", .{}, &.{}, R, H, 32, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.mlp.switch_mlp.gate_up_proj.lora_B", .{}, &.{E}, 2 * I, R, 32, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.mlp.switch_mlp.down_proj.lora_A", .{}, &.{}, R, I, 32, 0.25);
+    try putQ8Matrix(&t, "language_model.model.layers.1.mlp.switch_mlp.down_proj.lora_B", .{}, &.{E}, H, R, 32, 0.25);
+
+    const cfg_json =
+        \\{"peft_type":"LORA","r":32,"lora_alpha":32,"target_modules":["q_proj","k_proj","v_proj","o_proj","in_proj_qkv","in_proj_z","out_proj","in_proj_a","in_proj_b","gate_proj","up_proj","down_proj","gate_up_proj"]}
+    ;
+    try dir.dir.writeFile(io, .{ .sub_path = "adapter_config.json", .data = cfg_json });
+    try dir.dir.writeFile(io, .{ .sub_path = "adapter_model.safetensors", .data = try t.bytes() });
+}
+
+test "qwen4_exp served: per-request quantized Q8 LoRA switches cleanly, preserves base bit-for-bit, serves hidden-only, refuses unknown id, and leaks zero Metal bytes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    const lora_stack = @import("../../sdk/weights/lora.zig");
+    const abi_plugin = @import("../../abi/plugin.zig");
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+
+    var ad_tmp = testing.tmpDir(.{});
+    defer ad_tmp.cleanup();
+    try writeSyntheticQ8Adapter(io, a, &ad_tmp);
+    var ad_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ad_dir = ad_buf[0..try ad_tmp.dir.realPath(io, &ad_buf)];
+
+    // Baseline unadapted model (no launch adapters).
+    const bare = try Pair.open(.q4, 43);
+    defer bare.close();
+
+    // Second model with the synthetic Q8 adapter mounted as a `--lora-module` runtime adapter.
+    const saved_launch = lora_stack.launch_shared.get().*;
+    const saved_props = lora_stack.props_shared.get().*;
+    defer {
+        lora_stack.launch_shared.get().* = saved_launch;
+        lora_stack.props_shared.get().* = saved_props;
+    }
+    const adapted_id = lora_stack.aliasId("clef2-test");
+    const mods = [_]lora_stack.LaunchModule{.{ .alias = "clef2-test", .path = ad_dir, .id = adapted_id }};
+
+    // Stage the pack directory first so `setLaunch` matches its realpath before `driver.load`.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const files = try fixture.filesWith(arena.allocator(), 43, .q4, .{});
+    var pack_tmp = testing.tmpDir(.{});
+    defer pack_tmp.cleanup();
+    for (files) |f| try pack_tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var pack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pack_dir = pack_buf[0..try pack_tmp.dir.realPath(io, &pack_buf)];
+    lora_stack.setLaunch(pack_dir, null, &mods);
+
+    var scfg = try model.parseConfig(io, a, pack_dir);
+    defer scfg.deinit(a);
+    var served = try driver.load(io, a, &scfg, pack_dir, s);
+    defer served.deinit();
+    try testing.expect(served.qwen4Trunk().?.lora.runtime.len == 1);
+
+    const prompt = [_]i32{ 3, 17, 42, 99, 7, 50 };
+    const dec_tok = [_]i32{88};
+
+    var bare_slot: Slot = undefined;
+    var base_slot: Slot = undefined;
+    var ad_slot: Slot = undefined;
+    try bare_slot.init(scfg.num_hidden_layers);
+    defer bare_slot.deinit(&bare.served);
+    try base_slot.init(scfg.num_hidden_layers);
+    defer base_slot.deinit(&served);
+    try ad_slot.init(scfg.num_hidden_layers);
+    defer ad_slot.deinit(&served);
+    ad_slot.ctx.adapter_id = adapted_id;
+
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const p_ids = try tokens(&g, &prompt);
+    const d_ids = try tokens(&g, &dec_tok);
+
+    // 1. adapter_id == 0 is bit-for-bit equal to the unadapted model on both prefill and decode.
+    const bare_pre = try g.adopt(try bare.served.forwardWith(&bare_slot.ctx, p_ids));
+    const base_pre = try g.adopt(try served.forwardWith(&base_slot.ctx, p_ids));
+    try ops.expectBitEqual(bare_pre, base_pre);
+    const bare_dec = try g.adopt(try bare.served.forwardWith(&bare_slot.ctx, d_ids));
+    const base_dec = try g.adopt(try served.forwardWith(&base_slot.ctx, d_ids));
+    try ops.expectBitEqual(bare_dec, base_dec);
+
+    // 2. adapter_id == adapted_id moves logits (> 1e-3) with finite outputs on prefill (sorted MoE) and decode (unsorted MoE).
+    const ad_pre = try g.adopt(try served.forwardWith(&ad_slot.ctx, p_ids));
+    const ad_dec = try g.adopt(try served.forwardWith(&ad_slot.ctx, d_ids));
+    for ([_]Array{ ad_pre, ad_dec }) |arr| {
+        const vals = try parity.evalToF32(a, arr, mlx.mlx_array_size(arr), s);
+        defer a.free(vals);
+        for (vals) |v| try testing.expect(std.math.isFinite(v));
+    }
+    try testing.expect((try maxDiff(base_pre, ad_pre, s)) > 1e-3);
+    try testing.expect((try maxDiff(base_dec, ad_dec, s)) > 1e-3);
+
+    // 3. Unknown adapter_id returns `.failed` through the plugin table.
+    const bound = served.plugin.?;
+    const bad_toks = [_]u32{ 3, 17 };
+    const bad_pos = [_]u32{0};
+    const bad_slots = [_]u32{9001};
+    var bad_out: abi_plugin.ForwardOut = .{};
+    const bad_v = bound.table.forward(bound.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = 2,
+        .tokens = .of(&bad_toks),
+        .slots = .of(&bad_slots),
+        .positions = .of(&bad_pos),
+        .adapter_id = 0x0bad_cafe,
+    }, &bad_out);
+    try testing.expectEqual(abi_plugin.Verdict.Code.failed, bad_v.code);
+
+    // 4. `want_hidden = true` + `logits = .none` with adapter returns finite `[1, S, H]` hidden states.
+    const hid_toks = [_]u32{ 3, 17, 42, 99, 7, 50 };
+    const hid_pos = [_]u32{0};
+    const hid_slots = [_]u32{9002};
+    var hid_out: abi_plugin.ForwardOut = .{};
+    const hid_v = bound.table.forward(bound.model, &.{
+        .mode = .prefill,
+        .logits = .none,
+        .want_hidden = true,
+        .rows = hid_toks.len,
+        .tokens = .of(&hid_toks),
+        .slots = .of(&hid_slots),
+        .positions = .of(&hid_pos),
+        .adapter_id = adapted_id,
+    }, &hid_out);
+    defer {
+        if (hid_out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = hid_out.hidden.ctx });
+        if (hid_out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = hid_out.logits.ctx });
+        if (bound.table.release_slot) |rel| rel(bound.model, 9002);
+    }
+    try testing.expect(hid_v.isOk());
+    try testing.expect(hid_out.logits.ctx == null and hid_out.hidden.ctx != null);
+    const h_arr: Array = .{ .ctx = hid_out.hidden.ctx };
+    try testing.expectEqualSlices(c_int, &.{ 1, hid_toks.len, @intCast(scfg.hidden_size) }, mlx.getShape(h_arr));
+    const h_vals = try parity.evalToF32(a, h_arr, mlx.mlx_array_size(h_arr), s);
+    defer a.free(h_vals);
+    for (h_vals) |v| try testing.expect(std.math.isFinite(v));
+
+    // 5. Metal memory leak check across repeated adapted prefill + decode forwards.
+    // Detach the pooled-rope cache built under the outer slots above so the warmup owns its own entry before measuring.
+    served.qwen4Trunk().?.resetQsaPooledRope();
+    {
+        var leak_slot: Slot = undefined;
+        try leak_slot.init(scfg.num_hidden_layers);
+        defer leak_slot.deinit(&served);
+        leak_slot.ctx.adapter_id = adapted_id;
+        const w1 = try served.forwardWith(&leak_slot.ctx, p_ids);
+        try mlx.check(mlx.mlx_array_eval(w1));
+        _ = mlx.mlx_array_free(w1);
+        const w2 = try served.forwardWith(&leak_slot.ctx, d_ids);
+        try mlx.check(mlx.mlx_array_eval(w2));
+        _ = mlx.mlx_array_free(w2);
+    }
+    const settled_before = parity.mlxSettledActiveBytes(s);
+    for (0..3) |_| {
+        var leak_slot: Slot = undefined;
+        try leak_slot.init(scfg.num_hidden_layers);
+        defer leak_slot.deinit(&served);
+        leak_slot.ctx.adapter_id = adapted_id;
+        const lp = try served.forwardWith(&leak_slot.ctx, p_ids);
+        try mlx.check(mlx.mlx_array_eval(lp));
+        _ = mlx.mlx_array_free(lp);
+        const ld = try served.forwardWith(&leak_slot.ctx, d_ids);
+        try mlx.check(mlx.mlx_array_eval(ld));
+        _ = mlx.mlx_array_free(ld);
+    }
+    try testing.expectEqual(settled_before, parity.mlxSettledActiveBytes(s));
+}

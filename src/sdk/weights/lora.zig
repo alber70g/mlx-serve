@@ -65,7 +65,24 @@ pub const Ref = struct {
 };
 
 /// `w1*` and `w2` are a LoKr's factors; its `lokr_w2_b`/`lokr_w2_a` are W2's down/up, so they parse as `a`/`b`.
-pub const Role = enum { a, b, alpha, w1, w1_a, w1_b, w2, tucker, dora };
+pub const Role = enum {
+    a,
+    b,
+    a_scales,
+    a_biases,
+    b_scales,
+    b_biases,
+    delta,
+    delta_scales,
+    delta_biases,
+    alpha,
+    w1,
+    w1_a,
+    w1_b,
+    w2,
+    tucker,
+    dora,
+};
 /// `mlx_lm`: the key is mlx-lm's own (`lora_a` `[in, r]`, `lora_b` `[r, out]`), already in `Ref`'s orientation.
 pub const KeyInfo = struct { module: []const u8, role: Role, flat: bool = false, mlx_lm: bool = false, lokr: bool = false };
 
@@ -104,16 +121,27 @@ pub fn parseKey(key: []const u8) ?KeyInfo {
     const suffixes = .{
         .{ ".lora_A.default.weight", Role.a },
         .{ ".lora_A.weight", Role.a },
+        .{ ".lora_A.default.scales", Role.a_scales },
+        .{ ".lora_A.scales", Role.a_scales },
+        .{ ".lora_A.default.biases", Role.a_biases },
+        .{ ".lora_A.biases", Role.a_biases },
         .{ ".lora_down.default.weight", Role.a },
         .{ ".lora_down.weight", Role.a },
         .{ ".lora.down.default.weight", Role.a },
         .{ ".lora.down.weight", Role.a },
         .{ ".lora_B.default.weight", Role.b },
         .{ ".lora_B.weight", Role.b },
+        .{ ".lora_B.default.scales", Role.b_scales },
+        .{ ".lora_B.scales", Role.b_scales },
+        .{ ".lora_B.default.biases", Role.b_biases },
+        .{ ".lora_B.biases", Role.b_biases },
         .{ ".lora_up.default.weight", Role.b },
         .{ ".lora_up.weight", Role.b },
         .{ ".lora.up.default.weight", Role.b },
         .{ ".lora.up.weight", Role.b },
+        .{ ".delta.weight", Role.delta },
+        .{ ".delta.scales", Role.delta_scales },
+        .{ ".delta.biases", Role.delta_biases },
         .{ ".alpha", Role.alpha },
         .{ ".dora_scale", Role.dora },
     };
@@ -150,7 +178,7 @@ fn moduleOf(k: []const u8, suffix_len: usize, flat: bool) []const u8 {
 // comment above for the taxonomy of naming schemes this covers.
 // ════════════════════════════════════════════════════════════════════════
 
-pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, bailing_hybrid, gemma4, generic };
+pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, qwen4, bailing_hybrid, gemma4, generic };
 
 /// Which piece of a fused up-projection a canonical target draws from, when
 /// the source tensor packs several linears together (BFL's fused QKV in
@@ -387,10 +415,10 @@ const qwen3_5_table = blk: {
 // Routed experts and the router are not targets.
 const bailing_hybrid_table = blk: {
     const modules = .{
-        "attention.q_proj",           "attention.k_proj",           "attention.v_proj",         "attention.g_proj",
-        "attention.f_proj",           "attention.b_proj",           "attention.o_proj",         "attention.q_a_proj",
-        "attention.q_b_proj",         "attention.kv_a_proj_with_mqa", "attention.kv_b_proj",    "attention.dense",
-        "mlp.gate_proj",              "mlp.up_proj",                "mlp.down_proj",            "mlp.shared_experts.gate_proj",
+        "attention.q_proj",           "attention.k_proj",             "attention.v_proj",    "attention.g_proj",
+        "attention.f_proj",           "attention.b_proj",             "attention.o_proj",    "attention.q_a_proj",
+        "attention.q_b_proj",         "attention.kv_a_proj_with_mqa", "attention.kv_b_proj", "attention.dense",
+        "mlp.gate_proj",              "mlp.up_proj",                  "mlp.down_proj",       "mlp.shared_experts.gate_proj",
         "mlp.shared_experts.up_proj", "mlp.shared_experts.down_proj",
     };
     const prefixes = .{ "layers.{}.", "model.layers.{}." };
@@ -407,15 +435,52 @@ const bailing_hybrid_table = blk: {
 // Routed experts (`experts.switch_glu.*`) and `router.proj` are not targets.
 const gemma4_table = blk: {
     const modules = .{
-        "self_attn.q_proj",     "self_attn.k_proj", "self_attn.v_proj",     "self_attn.o_proj",
-        "mlp.gate_proj",        "mlp.up_proj",      "mlp.down_proj",
-        "per_layer_input_gate", "per_layer_projection",
+        "self_attn.q_proj",     "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+        "mlp.gate_proj",        "mlp.up_proj",      "mlp.down_proj",    "per_layer_input_gate",
+        "per_layer_projection",
     };
     const prefixes = .{ "layers.{}.", "language_model.model.layers.{}.", "model.language_model.layers.{}.", "model.layers.{}." };
     var rows: [modules.len * prefixes.len]AliasRow = undefined;
     var n = 0;
     for (modules) |m| for (prefixes) |pfx| {
         rows[n] = t("layers.{}." ++ m, pfx ++ m);
+        n += 1;
+    };
+    break :blk rows;
+};
+
+// Qwen4 / Qwen3.8-Flash-Next (`qwen4_exp`, `qwen4`, `qwen4_moe`): GDN, QSA full attention,
+// shared expert (2D) and routed experts (3D). `switch_mlp` aliases map onto `mlp.experts.*`.
+const qwen4_table = blk: {
+    const modules = .{
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.out_proj",
+        "linear_attn.in_proj_a",
+        "linear_attn.in_proj_b",
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj",
+        "mlp.experts.gate_up_proj",
+        "mlp.experts.down_proj",
+    };
+    const expert_aliases = .{
+        .{ "mlp.experts.gate_up_proj", "mlp.switch_mlp.gate_up_proj" },
+        .{ "mlp.experts.down_proj", "mlp.switch_mlp.down_proj" },
+    };
+    const prefixes = .{ "layers.{}.", "model.language_model.layers.{}.", "language_model.model.layers.{}.", "model.layers.{}." };
+    var rows: [(modules.len + expert_aliases.len) * prefixes.len]AliasRow = undefined;
+    var n = 0;
+    for (modules) |m| for (prefixes) |pfx| {
+        rows[n] = t("layers.{}." ++ m, pfx ++ m);
+        n += 1;
+    };
+    for (expert_aliases) |pair| for (prefixes) |pfx| {
+        rows[n] = t("layers.{}." ++ pair[0], pfx ++ pair[1]);
         n += 1;
     };
     break :blk rows;
@@ -429,6 +494,7 @@ fn archTable(arch: Arch) []const AliasRow {
         .qwen_image21 => &qwen_image21_table,
         .inkling2 => &inkling2_table,
         .qwen3_5 => &qwen3_5_table,
+        .qwen4 => &qwen4_table,
         .bailing_hybrid => &bailing_hybrid_table,
         .gemma4 => &gemma4_table,
         .generic => &.{},
@@ -864,19 +930,71 @@ pub fn addSlot(y: mlx.mlx_array, x: mlx.mlx_array, slot: *const Slot, s: mlx.mlx
     return addTo(y, x, slot.active(), s);
 }
 
-/// One loaded adapter pair, keyed by the module it targets.
+/// One affine-quantized adapter matrix (2D `[out, packed_in]` or 3D `[E, out, packed_in]`, untransposed).
+pub const QuantMatrix = struct {
+    w: mlx.mlx_array = .{},
+    s: mlx.mlx_array = .{},
+    b: mlx.mlx_array = .{},
+    bits: u8 = 0,
+    group_size: u16 = 0,
+
+    pub fn isSet(q: QuantMatrix) bool {
+        return q.w.ctx != null;
+    }
+
+    pub fn deinit(q: *QuantMatrix) void {
+        for ([_]mlx.mlx_array{ q.w, q.s, q.b }) |h| if (h.ctx != null) {
+            _ = mlx.mlx_array_free(h);
+        };
+        q.* = .{};
+    }
+};
+
+/// Infer affine 8-bit group size from a packed `uint32` weight shape and its scales shape.
+/// Both must share the same 2D or 3D leading dimensions and divide `w_shape[-1] * 4` cleanly into 32, 64, or 128.
+pub fn inferQuantGroupSize(w_shape: []const c_int, s_shape: []const c_int) !u16 {
+    if (w_shape.len != s_shape.len or (w_shape.len != 2 and w_shape.len != 3)) return error.BadLoraShape;
+    for (0..w_shape.len - 1) |i| {
+        if (w_shape[i] <= 0 or w_shape[i] != s_shape[i]) return error.BadLoraShape;
+    }
+    const w_last: i64 = w_shape[w_shape.len - 1];
+    const s_last: i64 = s_shape[s_shape.len - 1];
+    if (w_last <= 0 or s_last <= 0) return error.BadLoraShape;
+    const in_dim = w_last * 4;
+    if (@rem(in_dim, s_last) != 0) return error.BadLoraShape;
+    const gs = @divExact(in_dim, s_last);
+    if (gs != 32 and gs != 64 and gs != 128) return error.BadLoraShape;
+    return @intCast(gs);
+}
+
+/// One loaded adapter pair (or dense delta), keyed by the module it targets.
 pub const Entry = struct {
     module: []u8, // owned
-    at: mlx.mlx_array, // [in, r] bf16
-    bt: mlx.mlx_array, // [r, out] bf16; null for a LoKr whose W2 is whole
-    scale: f32, // the file's own alpha ratio, or the net scaling `loadPeft` stamps on a text adapter
+    at: mlx.mlx_array = .{ .ctx = null }, // [in, r] bf16 (or [E, in, r] for 3D bf16); null for quantized/delta
+    bt: mlx.mlx_array = .{ .ctx = null }, // [r, out] bf16 (or [E, r, out]); null for LoKr whole W2 / quantized / delta
+    scale: f32 = 1.0, // the file's own alpha ratio, or the net scaling `loadPeft` stamps on a text adapter
     kron: mlx.mlx_array = .{ .ctx = null }, // a LoKr's W1ᵀ (`Ref.kron`)
+    qa: QuantMatrix = .{}, // quantized lora_A, untransposed
+    qb: QuantMatrix = .{}, // quantized lora_B, untransposed
+    delta_q: QuantMatrix = .{}, // quantized dense delta [out, packed_in], untransposed
+    delta_w: mlx.mlx_array = .{ .ctx = null }, // dense bf16 delta [out, in], untransposed
+
+    pub fn isDenseDelta(e: *const Entry) bool {
+        return e.delta_q.isSet() or e.delta_w.ctx != null;
+    }
+
+    pub fn hasQuant(e: *const Entry) bool {
+        return e.qa.isSet() or e.qb.isSet() or e.delta_q.isSet();
+    }
 
     fn deinit(e: *Entry, a: std.mem.Allocator) void {
         a.free(e.module);
-        for ([_]mlx.mlx_array{ e.at, e.bt, e.kron }) |h| if (h.ctx != null) {
+        for ([_]mlx.mlx_array{ e.at, e.bt, e.kron, e.delta_w }) |h| if (h.ctx != null) {
             _ = mlx.mlx_array_free(h);
         };
+        e.qa.deinit();
+        e.qb.deinit();
+        e.delta_q.deinit();
     }
 };
 
@@ -978,6 +1096,13 @@ pub const Stack = struct {
 const Partial = struct {
     a: mlx.mlx_array = .{ .ctx = null },
     b: mlx.mlx_array = .{ .ctx = null },
+    a_scales: mlx.mlx_array = .{ .ctx = null },
+    a_biases: mlx.mlx_array = .{ .ctx = null },
+    b_scales: mlx.mlx_array = .{ .ctx = null },
+    b_biases: mlx.mlx_array = .{ .ctx = null },
+    delta: mlx.mlx_array = .{ .ctx = null },
+    delta_scales: mlx.mlx_array = .{ .ctx = null },
+    delta_biases: mlx.mlx_array = .{ .ctx = null },
     w1: mlx.mlx_array = .{ .ctx = null },
     w1_a: mlx.mlx_array = .{ .ctx = null },
     w1_b: mlx.mlx_array = .{ .ctx = null },
@@ -993,6 +1118,13 @@ const Partial = struct {
         return switch (role) {
             .a => &p.a,
             .b => &p.b,
+            .a_scales => &p.a_scales,
+            .a_biases => &p.a_biases,
+            .b_scales => &p.b_scales,
+            .b_biases => &p.b_biases,
+            .delta => &p.delta,
+            .delta_scales => &p.delta_scales,
+            .delta_biases => &p.delta_biases,
             .w1 => &p.w1,
             .w1_a => &p.w1_a,
             .w1_b => &p.w1_b,
@@ -1002,7 +1134,21 @@ const Partial = struct {
     }
 
     fn deinit(p: *Partial) void {
-        for ([_]mlx.mlx_array{ p.a, p.b, p.w1, p.w1_a, p.w1_b, p.w2 }) |h| if (h.ctx != null) {
+        for ([_]mlx.mlx_array{
+            p.a,
+            p.b,
+            p.a_scales,
+            p.a_biases,
+            p.b_scales,
+            p.b_biases,
+            p.delta,
+            p.delta_scales,
+            p.delta_biases,
+            p.w1,
+            p.w1_a,
+            p.w1_b,
+            p.w2,
+        }) |h| if (h.ctx != null) {
             _ = mlx.mlx_array_free(h);
         };
     }
@@ -1236,10 +1382,78 @@ pub fn loadFile(allocator: std.mem.Allocator, path: []const u8, arch: Arch) !Fil
             lokr_modules += 1;
             continue;
         }
+        if (p.delta.ctx != null) {
+            if (p.a.ctx != null or p.b.ctx != null or p.a_scales.ctx != null or p.b_scales.ctx != null or p.a_biases.ctx != null or p.b_biases.ctx != null) {
+                return error.BadLoraShape;
+            }
+            var canon_bufs: [MAX_FANOUT]CanonBuf = undefined;
+            var canon_out: [MAX_FANOUT]CanonMatch = undefined;
+            const matches = canonicalize(e.key_ptr.*, p.flat, arch, &canon_bufs, &canon_out);
+            for (matches) |m| {
+                if (m.split != .none) return error.BadLoraShape;
+                var entry: Entry = .{
+                    .module = try allocator.dupe(u8, m.canon),
+                    .scale = p.alpha orelse file_scale orelse 1.0,
+                };
+                errdefer entry.deinit(allocator);
+                if (p.delta_scales.ctx != null) {
+                    entry.delta_q = try prepQuant(p.delta, p.delta_scales, p.delta_biases, s);
+                    if (mlx.getShape(entry.delta_q.w).len != 2) return error.BadLoraShape;
+                } else {
+                    if (p.delta_biases.ctx != null or mlx.getShape(p.delta).len != 2) return error.BadLoraShape;
+                    entry.delta_w = try prep(p.delta, false, s);
+                }
+                try entries.append(allocator, entry);
+            }
+            continue;
+        }
         if (p.a.ctx == null or p.b.ctx == null) {
             incomplete += 1;
             continue; // incomplete pair
         }
+        const a_quant = p.a_scales.ctx != null;
+        const b_quant = p.b_scales.ctx != null;
+        const a_ndim = mlx.getShape(p.a).len;
+        const b_ndim = mlx.getShape(p.b).len;
+        if ((!a_quant and p.a_biases.ctx != null) or (!b_quant and p.b_biases.ctx != null)) return error.BadLoraShape;
+        if (a_quant or b_quant or a_ndim == 3 or b_ndim == 3) {
+            if (p.mlx_lm) return error.BadLoraShape;
+            if ((a_ndim != 2 and a_ndim != 3) or (b_ndim != 2 and b_ndim != 3)) return error.BadLoraShape;
+            const a_sh = mlx.getShape(p.a);
+            const full_rank: c_int = if (a_ndim == 2) a_sh[0] else a_sh[1];
+            if (full_rank <= 0) return error.BadLoraShape;
+            var canon_bufs: [MAX_FANOUT]CanonBuf = undefined;
+            var canon_out: [MAX_FANOUT]CanonMatch = undefined;
+            const matches = canonicalize(e.key_ptr.*, p.flat, arch, &canon_bufs, &canon_out);
+            for (matches) |m| {
+                if (m.split != .none) return error.BadLoraShape;
+                var entry: Entry = .{
+                    .module = try allocator.dupe(u8, m.canon),
+                    .scale = if (p.alpha) |al|
+                        al / @as(f32, @floatFromInt(full_rank))
+                    else
+                        file_scale orelse 1.0,
+                };
+                errdefer entry.deinit(allocator);
+                if (a_quant) {
+                    entry.qa = try prepQuant(p.a, p.a_scales, p.a_biases, s);
+                } else if (a_ndim == 3) {
+                    entry.at = try prep3d(p.a, s);
+                } else {
+                    entry.at = try prep(p.a, true, s);
+                }
+                if (b_quant) {
+                    entry.qb = try prepQuant(p.b, p.b_scales, p.b_biases, s);
+                } else if (b_ndim == 3) {
+                    entry.bt = try prep3d(p.b, s);
+                } else {
+                    entry.bt = try prep(p.b, true, s);
+                }
+                try entries.append(allocator, entry);
+            }
+            continue;
+        }
+        if (a_ndim != 2 or b_ndim != 2) return error.BadLoraShape;
         const full_rank: c_int = mlx.getShape(p.a)[if (p.mlx_lm) 1 else 0]; // A [r,in] (mlx-lm: [in,r])
         // The down-projection (A) is ALWAYS shared across every target of a
         // fused source tensor: a LoRA trained over a fused QKV linear has
@@ -1432,6 +1646,52 @@ fn prep(w: mlx.mlx_array, transpose: bool, s: mlx.mlx_stream) !mlx.mlx_array {
     return out;
 }
 
+/// 3D PEFT matrix `[E, rows, cols]` -> materialized bf16 `[E, cols, rows]`, ready for `mlx_gather_mm`.
+fn prep3d(w: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+    const axes = [_]c_int{ 0, 2, 1 };
+    var t_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(t_arr);
+    try mlx.check(mlx.mlx_transpose_axes(&t_arr, w, &axes, 3, s));
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, t_arr, false, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, c, .bfloat16, s));
+    _ = mlx.mlx_array_eval(out);
+    return out;
+}
+
+/// Materialize an affine Q8 triple (`uint32` packed weights + `bf16` scales/biases) untransposed.
+fn prepQuant(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, s: mlx.mlx_stream) !QuantMatrix {
+    if (w.ctx == null or sc.ctx == null or bi.ctx == null) return error.BadLoraShape;
+    if (mlx.mlx_array_dtype(w) != .uint32) return error.BadLoraShape;
+    const w_sh = mlx.getShape(w);
+    const s_sh = mlx.getShape(sc);
+    const b_sh = mlx.getShape(bi);
+    const gs = try inferQuantGroupSize(w_sh, s_sh);
+    if (!std.mem.eql(c_int, s_sh, b_sh)) return error.BadLoraShape;
+    var q: QuantMatrix = .{ .bits = 8, .group_size = gs };
+    errdefer q.deinit();
+    q.w = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_contiguous(&q.w, w, false, s));
+    var sc_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc_c);
+    try mlx.check(mlx.mlx_contiguous(&sc_c, sc, false, s));
+    q.s = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&q.s, sc_c, .bfloat16, s));
+    var bi_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi_c);
+    try mlx.check(mlx.mlx_contiguous(&bi_c, bi, false, s));
+    q.b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_astype(&q.b, bi_c, .bfloat16, s));
+    const arrs = [_]mlx.mlx_array{ q.w, q.s, q.b };
+    const vec = mlx.mlx_vector_array_new_data(&arrs, arrs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_eval(vec));
+    return q;
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // Text-model PEFT adapters (`--lora` / `--lora-module`) and the load-time fold
 // ════════════════════════════════════════════════════════════════════════
@@ -1597,20 +1857,38 @@ pub fn loadPeft(
         if (file.incomplete > 0) return error.IncompleteAdapter;
         for (file.entries) |*e| {
             if (!tableHasCanonical(e.module, arch)) return error.UnknownAdapterModule;
-            if (mlx.getShape(e.at)[1] != mlx.getShape(e.bt)[0]) return error.BadLoraShape;
+            try validateEntryShapes(e);
         }
     }
     // Every entry's net scaling is the config's `alpha / r` (a PEFT file's
     // entries carry no alpha of their own — the media file-scale default 1.0
-    // would quarter a common alpha-4 rank-8 adapter). The CLI's override
-    // replaces the config's scaling outright.
-    for (file.entries) |*e| e.scale = scale_override orelse peeked.scale;
+    // would quarter a common alpha-4 rank-8 adapter). A dense delta already
+    // holds ΔW directly so its default scale is 1.0; the CLI's override
+    // replaces the scaling outright.
+    for (file.entries) |*e| e.scale = if (e.isDenseDelta()) (scale_override orelse 1.0) else (scale_override orelse peeked.scale);
     return .{
         .file = file,
         .name = try allocator.dupe(u8, std.fs.path.basename(weights)),
         .scale = scale_override orelse peeked.scale,
         .digest = peeked.digest,
     };
+}
+
+/// Check rank and leading-dimension consistency across 2D/3D BF16/quantized LoRA pairs and dense deltas.
+fn validateEntryShapes(e: *const Entry) !void {
+    if (e.isDenseDelta()) return;
+    const a_sh = if (e.qa.isSet()) mlx.getShape(e.qa.w) else mlx.getShape(e.at);
+    const b_sh = if (e.qb.isSet()) mlx.getShape(e.qb.w) else mlx.getShape(e.bt);
+    const a_rank: c_int = if (e.qa.isSet())
+        (if (a_sh.len == 2) a_sh[0] else a_sh[1])
+    else
+        (if (a_sh.len == 2) a_sh[1] else a_sh[2]);
+    const b_rank: c_int = if (e.qb.isSet())
+        b_sh[b_sh.len - 1] * 4
+    else
+        (if (b_sh.len == 2) b_sh[0] else b_sh[1]);
+    if (a_rank <= 0 or a_rank != b_rank) return error.BadLoraShape;
+    if (a_sh.len == 3 and b_sh.len == 3 and a_sh[0] != 1 and a_sh[0] != b_sh[0]) return error.BadLoraShape;
 }
 
 /// A plugin's launch `--lora`, attached unfused: the plugin walks its layers and `one`s (or `ref`s and `set`s) each
@@ -1974,6 +2252,23 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
         hashAdapter(&h, m.path, m.scale);
     }
     return std.fmt.bufPrint(buf, "lora-launch-{x:0>16}", .{h.final()}) catch null;
+}
+
+/// Total safetensors bytes across all launch adapters (`--lora` + `--lora-module`) targeting `model_dir`.
+pub fn residentBytesOf(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+    const lv = launchFor(model_dir);
+    if (!lv.any()) return 0;
+    var total: u64 = 0;
+    if (lv.single) |single| total +|= adapterWeightsBytes(io, allocator, single.path);
+    for (lv.modules) |mod| total +|= adapterWeightsBytes(io, allocator, mod.path);
+    return total;
+}
+
+fn adapterWeightsBytes(io: std.Io, allocator: std.mem.Allocator, spec: []const u8) u64 {
+    const weights = resolveAdapterWeights(io, allocator, spec) catch return 0;
+    defer allocator.free(weights);
+    const st = std.Io.Dir.cwd().statFile(io, weights, .{}) catch return 0;
+    return st.size;
 }
 
 /// An adapter's cache identity: its spec, the CLI scale, the config digest and the weights file's mtime, so a
@@ -3894,4 +4189,78 @@ test "addTo over a row split's share: every row comes out as the whole sequence'
             try testing.expectEqual(@as(f32, 0), try parity.maxAbsDiffF32(got, part[2], s));
         }
     }
+}
+
+test "parseKey and canonicalize: Arch.qwen4 covers 2D, 3D, scales/biases, dense deltas, and switch_mlp aliases" {
+    const cases = [_]struct { key: []const u8, role: Role, canon: []const u8 }{
+        .{ .key = "model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A.weight", .role = .a, .canon = "layers.0.linear_attn.in_proj_qkv" },
+        .{ .key = "model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A.scales", .role = .a_scales, .canon = "layers.0.linear_attn.in_proj_qkv" },
+        .{ .key = "model.language_model.layers.0.linear_attn.in_proj_qkv.lora_A.biases", .role = .a_biases, .canon = "layers.0.linear_attn.in_proj_qkv" },
+        .{ .key = "language_model.model.layers.2.linear_attn.in_proj_z.lora_B.scales", .role = .b_scales, .canon = "layers.2.linear_attn.in_proj_z" },
+        .{ .key = "model.layers.2.linear_attn.out_proj.lora_B.biases", .role = .b_biases, .canon = "layers.2.linear_attn.out_proj" },
+        .{ .key = "layers.0.linear_attn.in_proj_a.delta.weight", .role = .delta, .canon = "layers.0.linear_attn.in_proj_a" },
+        .{ .key = "layers.0.linear_attn.in_proj_a.delta.scales", .role = .delta_scales, .canon = "layers.0.linear_attn.in_proj_a" },
+        .{ .key = "layers.0.linear_attn.in_proj_b.delta.biases", .role = .delta_biases, .canon = "layers.0.linear_attn.in_proj_b" },
+        .{ .key = "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.default.scales", .role = .a_scales, .canon = "layers.3.self_attn.q_proj" },
+        .{ .key = "model.layers.3.self_attn.k_proj.lora_B.default.biases", .role = .b_biases, .canon = "layers.3.self_attn.k_proj" },
+        .{ .key = "layers.3.self_attn.v_proj.lora_A.weight", .role = .a, .canon = "layers.3.self_attn.v_proj" },
+        .{ .key = "layers.3.self_attn.o_proj.lora_B.weight", .role = .b, .canon = "layers.3.self_attn.o_proj" },
+        .{ .key = "language_model.model.layers.1.mlp.shared_expert.gate_proj.lora_A.weight", .role = .a, .canon = "layers.1.mlp.shared_expert.gate_proj" },
+        .{ .key = "model.layers.1.mlp.shared_expert.up_proj.lora_B.weight", .role = .b, .canon = "layers.1.mlp.shared_expert.up_proj" },
+        .{ .key = "layers.1.mlp.shared_expert.down_proj.lora_A.scales", .role = .a_scales, .canon = "layers.1.mlp.shared_expert.down_proj" },
+        .{ .key = "model.language_model.layers.1.mlp.experts.gate_up_proj.lora_B.weight", .role = .b, .canon = "layers.1.mlp.experts.gate_up_proj" },
+        .{ .key = "language_model.model.layers.1.mlp.switch_mlp.gate_up_proj.lora_B.scales", .role = .b_scales, .canon = "layers.1.mlp.experts.gate_up_proj" },
+        .{ .key = "model.layers.1.mlp.switch_mlp.down_proj.lora_A.biases", .role = .a_biases, .canon = "layers.1.mlp.experts.down_proj" },
+    };
+    for (cases) |tc| {
+        const info = parseKey(tc.key) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(tc.role, info.role);
+        var bufs: [MAX_FANOUT]CanonBuf = undefined;
+        var out: [MAX_FANOUT]CanonMatch = undefined;
+        const matches = canonicalize(info.module, info.flat, .qwen4, &bufs, &out);
+        try testing.expectEqual(@as(usize, 1), matches.len);
+        try testing.expectEqualStrings(tc.canon, matches[0].canon);
+        try testing.expect(tableHasCanonical(matches[0].canon, .qwen4));
+    }
+    try testing.expect(!tableHasCanonical("layers.0.mlp.gate", .qwen4));
+}
+
+test "inferQuantGroupSize: validates 2D/3D affine Q8 shapes and rejects mismatched or unsupported group sizes" {
+    // 2D Q8: [32, 2048/4=512] with scales [32, 2048/64=32] -> gs=64
+    try testing.expectEqual(@as(u16, 64), try inferQuantGroupSize(&.{ 32, 512 }, &.{ 32, 32 }));
+    // 2D Q8: [2048, 32/4=8] with scales [2048, 32/32=1] -> gs=32
+    try testing.expectEqual(@as(u16, 32), try inferQuantGroupSize(&.{ 2048, 8 }, &.{ 2048, 1 }));
+    // 3D Q8 routed experts: [256, 1024, 32/4=8] with scales [256, 1024, 1] -> gs=32
+    try testing.expectEqual(@as(u16, 32), try inferQuantGroupSize(&.{ 256, 1024, 8 }, &.{ 256, 1024, 1 }));
+    // gs=128
+    try testing.expectEqual(@as(u16, 128), try inferQuantGroupSize(&.{ 16, 512 }, &.{ 16, 16 }));
+    // Errors: ndim mismatch, 1D/4D, leading dim mismatch, non-divisible, unsupported gs (16 or 256)
+    try testing.expectError(error.BadLoraShape, inferQuantGroupSize(&.{ 32, 512 }, &.{ 1, 32, 32 }));
+    try testing.expectError(error.BadLoraShape, inferQuantGroupSize(&.{512}, &.{32}));
+    try testing.expectError(error.BadLoraShape, inferQuantGroupSize(&.{ 32, 512 }, &.{ 16, 32 }));
+    try testing.expectError(error.BadLoraShape, inferQuantGroupSize(&.{ 4, 32, 512 }, &.{ 8, 32, 32 }));
+    try testing.expectError(error.BadLoraShape, inferQuantGroupSize(&.{ 32, 10 }, &.{ 32, 3 }));
+    try testing.expectError(error.BadLoraShape, inferQuantGroupSize(&.{ 32, 8 }, &.{ 32, 2 })); // gs=16
+    try testing.expectError(error.BadLoraShape, inferQuantGroupSize(&.{ 32, 128 }, &.{ 32, 2 })); // gs=256
+}
+
+test "residentBytesOf: sums safetensors sizes for launch single and module adapters targeting model_dir" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.safetensors", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.safetensors", .data = "0123456789abcdef0123" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const pa = try std.fmt.allocPrint(testing.allocator, "{s}/a.safetensors", .{dir});
+    defer testing.allocator.free(pa);
+    const pb = try std.fmt.allocPrint(testing.allocator, "{s}/b.safetensors", .{dir});
+    defer testing.allocator.free(pb);
+
+    const saved = launch_shared.get().*;
+    defer launch_shared.get().* = saved;
+    const mods = [_]LaunchModule{.{ .alias = "m1", .path = pb, .id = aliasId("m1") }};
+    setLaunch(dir, .{ .path = pa }, &mods);
+    try testing.expectEqual(@as(u64, 30), residentBytesOf(io, testing.allocator, dir));
+    try testing.expectEqual(@as(u64, 0), residentBytesOf(io, testing.allocator, "/nonexistent-model-dir"));
 }

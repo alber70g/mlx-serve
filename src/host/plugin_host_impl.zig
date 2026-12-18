@@ -6,6 +6,9 @@ const std = @import("std");
 const abi = @import("../abi/host.zig");
 const table = @import("../sdk/host_process.zig");
 const metrics = @import("metrics/metrics.zig");
+const registry_mod = @import("registry/registry.zig");
+const mlx_engine = @import("engines/mlx.zig");
+const lora_stack = @import("../sdk/weights/lora.zig");
 
 /// The table's options in the server: `m` = `--metrics` (null = off).
 pub fn options(allocator: std.mem.Allocator, m: ?*metrics.Metrics) table.Options {
@@ -15,6 +18,7 @@ pub fn options(allocator: std.mem.Allocator, m: ?*metrics.Metrics) table.Options
         .counter_ctx = m,
         .ane = @import("plugin_ane.zig").table(),
         .model_claimant = modelClaimant,
+        .borrow_trunk = borrowTrunk,
     };
 }
 
@@ -26,6 +30,50 @@ pub fn processHost() *const abi.Host {
 /// The model table serving a pack: a loaded outside plugin's that wins it, else the built-in that claims it.
 fn modelClaimant(_: ?*anyopaque, model_type: abi.Str, config_json: abi.Str, dir: *const @import("../abi/common.zig").PackDir) callconv(.c) ?*const @import("../abi/plugin.zig").ModelTable {
     return @import("plugins/loader.zig").modelClaimant(model_type.slice(), config_json.slice(), dir);
+}
+
+const BorrowHold = struct {
+    registry: *registry_mod.ModelRegistry,
+    lm: *registry_mod.LoadedModel,
+};
+
+fn releaseBorrow(ctx: ?*anyopaque) callconv(.c) void {
+    const hold: *BorrowHold = @ptrCast(@alignCast(ctx orelse return));
+    hold.registry.release(hold.lm);
+    std.heap.c_allocator.destroy(hold);
+}
+
+/// Pin a `.ready` registry entry matching `model_dir` and resolve an optional `--lora-module` alias.
+fn borrowTrunk(_: ?*anyopaque, model_dir: abi.Str, adapter_alias: abi.Str, out: *abi.BorrowedTrunk) callconv(.c) abi.Verdict {
+    const reg = @import("http/server.zig").global_registry orelse return abi.Verdict.refuse(.unsupported, "no model registry");
+    const dir = model_dir.slice();
+    if (dir.len == 0) return abi.Verdict.refuse(.failed, "empty model_dir");
+    const alias = adapter_alias.slice();
+    const adapter_id: u64 = if (alias.len > 0) blk: {
+        const id = lora_stack.serverAdapterId(alias);
+        if (id == 0) return abi.Verdict.refuse(.failed, "unknown adapter alias");
+        break :blk id;
+    } else 0;
+    const lm = reg.pinReadyByPath(dir) orelse return abi.Verdict.refuse(.failed, "model not ready");
+    var pt: mlx_engine.PluginTrunk = undefined;
+    if (!mlx_engine.api().plugin_trunk(lm, &pt)) {
+        reg.release(lm);
+        return abi.Verdict.refuse(.unsupported, "model has no plugin trunk");
+    }
+    const hold = std.heap.c_allocator.create(BorrowHold) catch {
+        reg.release(lm);
+        return abi.Verdict.refuse(.failed, "out of memory");
+    };
+    hold.* = .{ .registry = reg, .lm = lm };
+    out.* = .{
+        .table = pt.table,
+        .parsed = pt.parsed,
+        .model = pt.model,
+        .adapter_id = adapter_id,
+        .release_ctx = hold,
+        .release = releaseBorrow,
+    };
+    return .ok;
 }
 
 fn counter(ctx: ?*anyopaque, name: []const u8) ?*u64 {
@@ -60,7 +108,7 @@ test "process host: a serverless process's table answers format_claimant and eve
     const s = server.host();
 
     inline for (@typeInfo(abi.Host).@"struct".field_names) |name| {
-        const server_only = comptime std.mem.eql(u8, name, "ctx") or std.mem.eql(u8, name, "ane") or std.mem.eql(u8, name, "model_claimant");
+        const server_only = comptime std.mem.eql(u8, name, "ctx") or std.mem.eql(u8, name, "ane") or std.mem.eql(u8, name, "model_claimant") or std.mem.eql(u8, name, "borrow_trunk");
         if (!server_only and @field(bare.*, name) != @field(s.*, name)) {
             std.debug.print("Host.{s} differs in a serverless process\n", .{name});
             return error.FacilityDiffers;
@@ -108,9 +156,11 @@ test "process host: a serverless process's table has no model_claimant or ane, a
     defer u.restore();
     const bare = try table.process();
     try testing.expect(abi.modelClaimantOf(bare) == null);
+    try testing.expect(abi.borrowTrunkOf(bare) == null);
     try testing.expect(abi.aneOf(bare) == null);
     const Trunk = @import("../sdk/bases/trunk.zig").Trunk;
     try testing.expectError(error.HostHasNoModelClaimant, Trunk.parseVia(testing.io, testing.allocator, "/nonexistent-pack", bare, "{}"));
+    try testing.expectError(error.HostHasNoBorrowTrunk, Trunk.borrowVia(bare, "/nonexistent-pack", "", .{ .ctx = null }));
 }
 
 test "builtin host: metrics are no-ops when off and reach the named counter when on" {

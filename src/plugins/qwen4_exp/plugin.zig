@@ -25,6 +25,7 @@ const prompt_int8 = @import("w8a8.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
 const glp_stack = @import("../../sdk/weights/glp.zig");
+const lora_stack = @import("../../sdk/weights/lora.zig");
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const bill_mod = @import("bill.zig");
 const fixture = @import("fixture.zig");
@@ -266,6 +267,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (taken != null and ctx.tp_size > 1) try m.cfg.applyShard(.{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     model.resolveWeightPrefix(&m.cfg, &m.weights);
     const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
+    const lora_bytes = lora_stack.residentBytesOf(io, gpa, ctx.model_dir.slice());
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
@@ -273,6 +275,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .expert_quant = config.of(ctx.parsed).expert_quant,
         .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
         .w8a8_extra_bytes = prompt_int8.resident(requested),
+        .lora_extra_bytes = lora_bytes,
     });
     errdefer m.trunk.deinit();
     if (requested != .off) {
@@ -358,6 +361,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // The armed vector steers only a `+glp` request's forward; the engine's direct trunk calls carry plain rows.
     m.trunk.glp_on = f.steered();
     defer m.trunk.glp_on = false;
+    const adapter_id: u64 = if (f.size >= @offsetOf(abi.Forward, "adapter_id") + @sizeOf(u64)) f.adapter_id else 0;
+    m.trunk.active_adapter = m.trunk.lora.resolve(adapter_id) catch return Verdict.refuse(.failed, "qwen4_exp: unknown adapter id");
+    defer m.trunk.active_adapter = null;
     const batched_decode = device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2;
     m.split.target_ops = if (batched_decode) batchOps(device.device(), f.positions.slice()) else 0;
     m.split.follow(batched_decode);
@@ -652,6 +658,9 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
     out.* = shards +| prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
+    if (model_dir.len > 0) {
+        out.* +|= lora_stack.residentBytesOf(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice());
+    }
     if (glp_stack.launchFor(model_dir.slice())) |armed| {
         defer glp_stack.releaseVector(armed.vector);
         out.* += @import("glp.zig").residentBytes(armed);

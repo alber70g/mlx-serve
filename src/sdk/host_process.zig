@@ -31,6 +31,9 @@ pub const Options = struct {
     /// The model table that serves a pack (`Host.model_claimant`): the server's outside plugins and built-ins
     /// (`host/plugin_host_impl.zig`); null outside the server (the kit reaches no model registry).
     model_claimant: @FieldType(abi.Host, "model_claimant") = null,
+    /// Borrow a resident `.ready` model plugin's trunk (`Host.borrow_trunk`): the server's model registry;
+    /// null outside the server.
+    borrow_trunk: @FieldType(abi.Host, "borrow_trunk") = null,
 };
 
 /// Lives as long as any plugin holds its table: `ctx` points at it, so it is initialised in place.
@@ -63,13 +66,14 @@ pub const Builtin = struct {
         self.serve(opts);
     }
 
-    /// Puts `opts`' parts in the table (counter, ceiling, `ane`, `model_claimant`); the allocator stays the first.
+    /// Puts `opts`' parts in the table (counter, ceiling, `ane`, `model_claimant`, `borrow_trunk`); the allocator stays the first.
     fn serve(self: *Builtin, opts: Options) void {
         const gpa = self.opts.allocator;
         self.opts = opts;
         self.opts.allocator = gpa;
         self.table.ane = opts.ane;
         self.table.model_claimant = opts.model_claimant;
+        self.table.borrow_trunk = opts.borrow_trunk;
     }
 
     /// Frees the cached kernels: only when no plugin can launch them again (tests, process exit).

@@ -152,7 +152,9 @@ pub fn forwardQwen4VerifyRows(
 
     self.spec_capture_ssm = true;
     defer self.spec_capture_ssm = false;
+    defer self.active_lora_layer = null;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
+        self.active_lora_layer = layer_idx;
         const layer = &layers[layer_idx];
         var group_projection = true;
         if (group_projection) {
@@ -384,7 +386,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     }
     // Size the score transient against the widest single row (each row attends its own KV).
     const eval_cadence = prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(max_seq), kv_end, ctxs[0].cache.config.scheme != .off);
-    const batch_proj = self.outside == null and n >= 2;
+    const batch_proj = self.outside == null and self.active_adapter == null and n >= 2;
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
     var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
@@ -393,7 +395,9 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         _ = mlx.mlx_array_free(p);
     };
     const n_layers = layerCap(cfg.num_hidden_layers);
+    defer self.active_lora_layer = null;
     for (0..n_layers) |layer_idx| {
+        self.active_lora_layer = layer_idx;
         const lw = &ml[layer_idx];
         if (lw.ple) |*pw| {
             try self.hcFlush(&h, 1, total, &pending);
@@ -677,7 +681,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     self.solo_decode = solo and (!is_prefill or ladder != 0);
     defer self.solo_decode = false;
     var ladder_blocked = false;
+    defer self.active_lora_layer = null;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
+        self.active_lora_layer = layer_idx;
         const li: u32 = @intCast(layer_idx);
         const lw = &ml[layer_idx];
         const entry = &entries[layer_idx];

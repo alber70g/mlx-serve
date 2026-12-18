@@ -354,7 +354,7 @@ pub const Slot = struct {
             .drafter = params.drafter,
             .dflash = params.dflash,
             .drafter_block_size = params.drafter_block_size,
-            .enable_mtp = params.enable_mtp and params.speech == null,
+            .enable_mtp = params.enable_mtp and params.speech == null and params.adapter_id == 0,
             .speech = params.speech,
             .allow_batch_mtp = params.allow_batch_mtp,
             .mtp = if (params.mtp) |m| m.* else null,

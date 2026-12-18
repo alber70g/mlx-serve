@@ -26,6 +26,7 @@ const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
+const lora_state = @import("trunk/lora_state.zig");
 
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
@@ -69,6 +70,11 @@ pub const Trunk = struct {
     glp: ?@import("glp.zig").Glp = null,
     /// The forward running now is a `+glp` request's (`abi.Forward.steered`): only then does `glp` steer.
     glp_on: bool = false,
+    /// Launch PEFT LoRA adapters (`--lora` / `--lora-module`); active adapter is bound per forward.
+    lora: lora_state.Qwen4LoraSet = .{},
+    active_adapter: ?*const lora_state.Qwen4Adapter = null,
+    /// Layer currently executing inside a trunk forward loop (null inside MTP head calls).
+    active_lora_layer: ?usize = null,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
@@ -369,6 +375,16 @@ pub const Trunk = struct {
         return o.linearOf(w);
     }
 
+    pub inline fn layerLora(self: *const Trunk, layer_idx: usize) ?*const lora_state.Qwen4LayerLora {
+        const ad = self.active_adapter orelse return null;
+        return ad.layer(layer_idx);
+    }
+
+    pub inline fn activeLayerLora(self: *const Trunk) ?*const lora_state.Qwen4LayerLora {
+        const li = self.active_lora_layer orelse return null;
+        return self.layerLora(li);
+    }
+
     pub fn actDtype(self: *const Trunk) mlx.mlx_dtype {
         return self.config.actDtype();
     }
@@ -404,6 +420,9 @@ pub const Trunk = struct {
         _ = mlx.mlx_array_free(self.one);
         _ = mlx.mlx_array_free(self.rms_eps_arr);
         if (self.glp) |*g| g.deinit();
+        self.active_adapter = null;
+        self.active_lora_layer = null;
+        self.lora.deinit();
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();
         self.yarn_mscale_cast.deinit();

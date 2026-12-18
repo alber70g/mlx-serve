@@ -429,6 +429,9 @@ const Entry = struct {
     /// Workload the request belonged to (`server.requestCacheKey`, 0 = anonymous).
     /// Eviction is fair across keys: the key holding the most entries pays first.
     cache_key: u64 = 0,
+    /// Per-request model variant (LoRA adapter id / ablation / GLP); 0 = base model.
+    /// Non-zero variants are kept RAM-only and isolated from variant 0 and from each other.
+    variant: u64 = 0,
     /// `boundary.id` of a module entry's prefix key and tokens: how a session's tip names it.
     boundary: u64 = 0,
     /// A text entry's X-Session-Key (`tagSession`), 0 when untagged: a session export sends its newest (`kvSessionMatch`).
@@ -803,6 +806,7 @@ const ArcKey = struct {
 const ArcServed = struct {
     workload: u64,
     module_key: ?u64,
+    variant: u64 = 0,
     has_tools: bool,
     len: usize,
     hash: u64,
@@ -1517,7 +1521,21 @@ pub const HotPrefixCache = struct {
         require_ssm_checkpoint: bool,
         probe: ?*MatchProbe,
     ) ?struct { idx: usize, shared: usize } {
-        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, require_ssm_checkpoint, probe, null) orelse return null;
+        const m = self.findBestRestorableMatchForVariant(prompt_ids, has_tools, media, quant_config, require_ssm_checkpoint, probe, 0) orelse return null;
+        return .{ .idx = m.idx, .shared = m.shared };
+    }
+
+    fn findBestRestorableMatchForVariant(
+        self: *const HotPrefixCache,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        quant_config: kv_quant.KVQuantConfig,
+        require_ssm_checkpoint: bool,
+        probe: ?*MatchProbe,
+        variant: u64,
+    ) ?struct { idx: usize, shared: usize } {
+        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, require_ssm_checkpoint, probe, null, variant) orelse return null;
         return .{ .idx = m.idx, .shared = m.shared };
     }
 
@@ -1530,6 +1548,7 @@ pub const HotPrefixCache = struct {
         require_ssm_checkpoint: bool,
         probe: ?*MatchProbe,
         module_request: ?ModuleRequest,
+        variant: u64,
     ) ?struct { idx: usize, shared: usize, cut: usize = 0 } {
         var best_idx: ?usize = null;
         var best_shared: usize = 0;
@@ -1539,6 +1558,7 @@ pub const HotPrefixCache = struct {
             // A checked-out entry's buffers belong to another slot; its snapshot is empty.
             if (e.checked_out_by != null) continue;
             if (e.has_tools != has_tools) continue;
+            if (e.module == null and e.variant != variant) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
 
             const max_shared = @min(e.tokens.len, prompt_ids.len, mediaSharedBound(e.media, media));
@@ -1627,7 +1647,7 @@ pub const HotPrefixCache = struct {
         const binding = request.binding;
         const media_rows = request.media_rows;
         var best: ?ModuleMatch = null;
-        if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
+        if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request, request.binding.variant)) |m| {
             const e = &self.entries.items[m.idx];
             best = .{ .entry_id = e.id, .n = m.shared, .prefix_key = e.module.?.prefix_key, .cut = m.cut };
         }
@@ -2201,7 +2221,11 @@ pub const HotPrefixCache = struct {
     /// pre-filter only: the SSD tier, a lien, a QSA gap or a checkout taken since can still change
     /// what the real lookup restores.
     pub fn peekMatchedTokens(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, require_ssm_checkpoint: bool) usize {
-        const m = self.findBestRestorableMatch(prompt_ids, has_tools, &.{}, quant_config, require_ssm_checkpoint, null) orelse return 0;
+        return self.peekMatchedTokensForVariant(prompt_ids, has_tools, quant_config, require_ssm_checkpoint, 0);
+    }
+
+    pub fn peekMatchedTokensForVariant(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, require_ssm_checkpoint: bool, variant: u64) usize {
+        const m = self.findBestRestorableMatchForVariant(prompt_ids, has_tools, &.{}, quant_config, require_ssm_checkpoint, null, variant) orelse return 0;
         if (!require_ssm_checkpoint) return m.shared;
         const cps = self.entries.items[m.idx].ssm_checkpoints orelse return 0;
         const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse return 0;
@@ -2235,7 +2259,7 @@ pub const HotPrefixCache = struct {
     pub fn kvSessionMatch(self: *const HotPrefixCache, session: u64, quant_config: kv_quant.KVQuantConfig, hybrid: bool) ?KvExportMatch {
         var newest: ?*const Entry = null;
         for (self.entries.items) |*e| {
-            if (e.session == session and (newest == null or e.id > newest.?.id)) newest = e;
+            if (e.variant == 0 and e.session == session and (newest == null or e.id > newest.?.id)) newest = e;
         }
         const e = newest orelse return null;
         return self.kvExportMatch(e.tokens, e.has_tools, quant_config, hybrid, 2);
@@ -2243,9 +2267,13 @@ pub const HotPrefixCache = struct {
 
     /// Tags the text entry holding exactly `tokens` with `session`, after its commit.
     pub fn tagSession(self: *HotPrefixCache, tokens: []const u32, session: u64) void {
+        self.tagSessionForVariant(tokens, session, 0);
+    }
+
+    pub fn tagSessionForVariant(self: *HotPrefixCache, tokens: []const u32, session: u64, variant: u64) void {
         if (session == 0) return;
         for (self.entries.items) |*e| {
-            if (e.module == null and std.mem.eql(u32, e.tokens, tokens)) e.session = session;
+            if (e.module == null and e.variant == variant and std.mem.eql(u32, e.tokens, tokens)) e.session = session;
         }
     }
 
@@ -2267,10 +2295,14 @@ pub const HotPrefixCache = struct {
 
     /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it.
     pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
+        return self.respellPromptForVariant(allocator, prompt_ids, media, has_tools, quant_config, 0, spelling);
+    }
+
+    pub fn respellPromptForVariant(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, variant: u64, spelling: anytype) !?Respelled {
         var best: ?*const Entry = null;
         var best_shared: usize = 0;
         for (self.entries.items) |*e| {
-            if (e.checked_out_by != null or e.module != null or e.has_tools != has_tools) continue;
+            if (e.checked_out_by != null or e.module != null or e.variant != variant or e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
             const shared = std.mem.indexOfDiff(u32, e.tokens, prompt_ids) orelse return null;
             if (mediaSharedBound(e.media, media) < shared) continue;
@@ -2361,6 +2393,37 @@ pub const HotPrefixCache = struct {
         slot_id: ?usize,
         skip: bool,
     ) !LookupResult {
+        return self.lookupAndRestoreWithMediaVariant(
+            target_cache,
+            target_moe_seq_offset,
+            target_ssm_entries,
+            s,
+            prompt_ids,
+            has_tools,
+            media,
+            dflash_target,
+            mtp_target,
+            slot_id,
+            skip,
+            0,
+        );
+    }
+
+    pub fn lookupAndRestoreWithMediaVariant(
+        self: *HotPrefixCache,
+        target_cache: *KVCache,
+        target_moe_seq_offset: *usize,
+        target_ssm_entries: ?[]SSMCacheEntry,
+        s: mlx.mlx_stream,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        dflash_target: ?DflashTarget,
+        mtp_target: ?DflashTarget,
+        slot_id: ?usize,
+        skip: bool,
+        variant: u64,
+    ) !LookupResult {
         self.last_restored_used = null;
         self.last_restored_disk_id = null;
         if (skip) {
@@ -2370,20 +2433,19 @@ pub const HotPrefixCache = struct {
             return .{ .matched = 0, .full_match = false };
         }
         var probe: MatchProbe = .{};
-        const match = self.findBestRestorableMatch(
+        const match = self.findBestRestorableMatchForVariant(
             prompt_ids,
             has_tools,
             media,
             target_cache.config,
             target_ssm_entries != null,
             &probe,
+            variant,
         );
 
         // ── SSD tier: consult when it can beat the RAM match meaningfully
-        // (fresh boot, post-eviction). Phase 3 handles hybrid targets too —
-        // the tier persists per-position SSM checkpoints beside the KV chunks
-        // and restores both.
-        if (self.disk) |*d| disk: {
+        // (fresh boot, post-eviction). Non-zero variants stay RAM-only.
+        if (variant == 0) if (self.disk) |*d| disk: {
             // v9: the tier's records are (tokens, spans). The clamp moved
             // per-entry — `bestMatch` bounds each candidate at
             // `mediaSharedBound(entry.media, media)`: a request whose spans
@@ -2494,7 +2556,7 @@ pub const HotPrefixCache = struct {
                 .mtp_base = disk_mtp,
                 .slot_owned = true,
             };
-        }
+        };
 
         if (match == null) {
             try target_cache.truncate(0, s);
@@ -2861,7 +2923,7 @@ pub const HotPrefixCache = struct {
             resident_shared = @max(resident_shared, std.mem.indexOfDiff(u32, e.tokens, ids) orelse @min(e.tokens.len, ids.len));
         }
         if (tail_from == 0 and eff_media.len == 0) {
-            const served = self.arcTakeServed(cache_key, variantKey(prefix_key, binding.variant), has_tools, ids);
+            const served = self.arcTakeServed(cache_key, variantKey(prefix_key, binding.variant), 0, has_tools, ids);
             if (served > 0) reused = true;
             resident_shared = @max(resident_shared, served);
         }
@@ -3310,7 +3372,25 @@ pub const HotPrefixCache = struct {
         prompt_len: usize,
         ring_tail: ?KVCacheSnapshot,
     ) !CommitStatus {
+        return self.commitWithMediaStateVariant(source_cache, tokens, has_tools, media, cache_key, ssm_cps, dflash, mtp, prompt_len, ring_tail, 0);
+    }
+
+    pub fn commitWithMediaStateVariant(
+        self: *HotPrefixCache,
+        source_cache: *const KVCache,
+        tokens: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        cache_key: u64,
+        ssm_cps: ?[]SSMCheckpoint,
+        dflash: ?DflashCommit,
+        mtp: ?DflashCommit,
+        prompt_len: usize,
+        ring_tail: ?KVCacheSnapshot,
+        variant: u64,
+    ) !CommitStatus {
         const quant_config = source_cache.config;
+        const wants_disk = variant == 0 and self.disk != null;
         var new_tail = ring_tail;
         defer if (new_tail) |*t| t.deinit();
         // An item's key applies only to rows the entry covers: a cancelled
@@ -3325,13 +3405,13 @@ pub const HotPrefixCache = struct {
         const disk_media = spansBelow(eff_media, disk_tokens.len);
         const disk_spec = eff_media.len == 0;
 
-        // Record what the live cache holds now, before any byte-budget trim.
-        if (self.ssd_first and self.disk != null and disk_tokens.len > 0) {
+        // Record what the live cache holds now, before any byte-budget trim (RAM-only for variant != 0).
+        if (wants_disk and self.ssd_first and disk_tokens.len > 0) {
             self.capturePendingDisk(source_cache, disk_tokens, has_tools, disk_media, ssm_cps, if (disk_spec) dflash else null, if (disk_spec) mtp else null);
         }
         // The record shares the live KV; on an error return nothing consumes it and the slot's
         // KVCache deinit then frees nothing. Function scope on purpose.
-        errdefer if (self.pending_disk) |*p| {
+        errdefer if (wants_disk) if (self.pending_disk) |*p| {
             if (p.module == null) {
                 p.deinit(self.allocator);
                 self.pending_disk = null;
@@ -3343,7 +3423,7 @@ pub const HotPrefixCache = struct {
                 for (cps) |*cp| cp.deinit(self.allocator);
                 self.allocator.free(cps);
             }
-            if (self.pending_disk == null) return .declined;
+            if (!wants_disk or self.pending_disk == null) return .declined;
             self.disk_dirty = true;
             return .{ .disk_only = tokens.len };
         }
@@ -3351,6 +3431,7 @@ pub const HotPrefixCache = struct {
         var replace_idx: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.module != null) continue;
+            if (e.variant != variant) continue;
             if (e.has_tools != has_tools) continue;
             if (mediaSharedBound(e.media, eff_media) < e.tokens.len) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
@@ -3438,8 +3519,8 @@ pub const HotPrefixCache = struct {
                         self.entries.items[idx].tokens.len >= tl)
                     {
                         // The resident entry already covers the trim target;
-                        // the candidate's EXTRA tokens still belong on disk.
-                        self.spillDeclinedToDisk(&new_snap, disk_tokens, has_tools, disk_media, eff_cps, if (disk_spec) specCommits(&new_dflash, &new_mtp) else .{});
+                        // the candidate's EXTRA tokens still belong on disk (base variant only).
+                        if (wants_disk) self.spillDeclinedToDisk(&new_snap, disk_tokens, has_tools, disk_media, eff_cps, if (disk_spec) specCommits(&new_dflash, &new_mtp) else .{});
                         var discarded = new_snap;
                         discarded.deinit();
                         if (new_dflash) |*d| d.deinit();
@@ -3532,8 +3613,8 @@ pub const HotPrefixCache = struct {
             }
             if (!trimmed_ok) {
                 // RAM decline is not a value verdict: offer the candidate to
-                // the SSD tier before discarding it.
-                self.spillDeclinedToDisk(&new_snap, disk_tokens, has_tools, disk_media, eff_cps, if (disk_spec) specCommits(&new_dflash, &new_mtp) else .{});
+                // the SSD tier before discarding it (base variant only).
+                if (wants_disk) self.spillDeclinedToDisk(&new_snap, disk_tokens, has_tools, disk_media, eff_cps, if (disk_spec) specCommits(&new_dflash, &new_mtp) else .{});
                 var discarded_snap = new_snap;
                 discarded_snap.deinit();
                 if (new_dflash) |*d| d.deinit();
@@ -3588,7 +3669,7 @@ pub const HotPrefixCache = struct {
         // resident, so this costs GPU memory only in the accounting, and only
         // until the donor is evicted.
         if (replace_idx == null) inherit: {
-            const donor = self.bestCheckpointDonor(eff_tokens, has_tools, eff_media, quant_config) orelse
+            const donor = self.bestCheckpointDonor(eff_tokens, has_tools, eff_media, quant_config, variant) orelse
                 break :inherit;
             const budget: ?u64 = if (self.max_kv_bytes == 0)
                 null
@@ -3660,25 +3741,26 @@ pub const HotPrefixCache = struct {
         var reused_resident = false;
         var resident_shared: usize = 0;
         for (self.entries.items) |*e| {
-            if (e.module != null or e.cache_key != cache_key or e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config)) continue;
+            if (e.module != null or e.variant != variant or e.cache_key != cache_key or e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config)) continue;
             if (e.media.len != eff_media.len) continue;
             const shared = std.mem.indexOfDiff(u32, e.tokens, eff_tokens) orelse @min(e.tokens.len, eff_tokens.len);
             if (arcReuse(shared, e.tokens.len)) reused_resident = true;
             resident_shared = @max(resident_shared, shared);
         }
         if (eff_media.len == 0) {
-            const served = self.arcTakeServed(cache_key, null, has_tools, eff_tokens);
+            const served = self.arcTakeServed(cache_key, null, variant, has_tools, eff_tokens);
             if (served > 0) reused_resident = true;
             resident_shared = @max(resident_shared, served);
         }
+        const arc_prefix_key = variantKey(0, variant);
         const arc_incoming: ?ArcList = if (self.arc_ghosts.items.len > 0)
             self.arcReadmit(
                 .{
-                    .boundary = boundary_mod.id(0, eff_tokens, eff_media, has_tools, quant_config),
+                    .boundary = boundary_mod.id(arc_prefix_key, eff_tokens, eff_media, has_tools, quant_config),
                     .workload = cache_key,
                     .module = false,
                 },
-                0,
+                arc_prefix_key,
                 eff_tokens,
                 eff_media,
                 has_tools,
@@ -3742,6 +3824,7 @@ pub const HotPrefixCache = struct {
             e.has_tools = has_tools;
             e.media = media_owned;
             e.cache_key = cache_key;
+            e.variant = variant;
             e.quant_config = quant_config;
             e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes;
             e.ssm_checkpoints = merged_cps;
@@ -3756,7 +3839,7 @@ pub const HotPrefixCache = struct {
             e.arc_list = .frequent;
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
-            e.disk_dirty = self.disk != null;
+            e.disk_dirty = wants_disk;
             self.current_kv_bytes += e.kv_bytes;
             // Inherited SSM checkpoints can make a replacement larger than
             // `new_bytes`, so enforce the cap again on the final entry — but
@@ -3777,7 +3860,7 @@ pub const HotPrefixCache = struct {
                     if (!self.evictOneForCapacity("byte budget", null, null, arc_incoming)) break;
                 }
             }
-            if (self.disk != null) self.disk_dirty = true;
+            if (wants_disk) self.disk_dirty = true;
             self.logResident();
             return .{ .ok = eff_tokens.len };
         }
@@ -3806,6 +3889,7 @@ pub const HotPrefixCache = struct {
             .has_tools = has_tools,
             .media = media_owned,
             .cache_key = cache_key,
+            .variant = variant,
             .snapshot = new_snap,
             .id = self.bumpCounter(),
             .last_used = self.bumpCounter(),
@@ -3819,7 +3903,7 @@ pub const HotPrefixCache = struct {
             .dflash_bytes = new_dflash_bytes,
             .mtp = new_mtp,
             .mtp_bytes = new_mtp_bytes,
-            .disk_dirty = self.disk != null,
+            .disk_dirty = wants_disk,
         }) catch |err| {
             self.allocator.free(tokens_owned);
             self.allocator.free(media_owned);
@@ -3837,7 +3921,7 @@ pub const HotPrefixCache = struct {
         self.current_kv_bytes += new_bytes;
         // The trim prices a prefix against the checkpoints that survive a shed, so the shed runs here too.
         if (self.max_kv_bytes > 0) self.shedCheckpointsToFit();
-        if (self.disk != null) self.disk_dirty = true;
+        if (wants_disk) self.disk_dirty = true;
         self.logResident();
         return .{ .ok = eff_tokens.len };
     }
@@ -4322,7 +4406,7 @@ pub const HotPrefixCache = struct {
     }
 
     fn nativeSupersedes(newer: *const Entry, older: *const Entry, chunk: usize) bool {
-        if (newer == older or newer.module != null or newer.has_tools != older.has_tools) return false;
+        if (newer == older or newer.module != null or newer.variant != older.variant or newer.has_tools != older.has_tools) return false;
         if (newer.last_used < older.last_used or newer.tokens.len < older.tokens.len) return false;
         const shared = std.mem.indexOfDiff(u32, newer.tokens, older.tokens) orelse older.tokens.len;
         return shared + chunk > older.tokens.len;
@@ -4609,11 +4693,13 @@ pub const HotPrefixCache = struct {
         has_tools: bool,
         media: []const MediaSpan,
         quant_config: kv_quant.KVQuantConfig,
+        variant: u64,
     ) ?struct { idx: usize, shared: usize } {
         var best_idx: ?usize = null;
         var best_shared: usize = 0;
         var best_pos: usize = 0;
         for (self.entries.items, 0..) |*e, i| {
+            if (e.module != null or e.variant != variant) continue;
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant_config, quant_config)) continue;
             const cps = e.ssm_checkpoints orelse continue;
@@ -4877,6 +4963,7 @@ pub const HotPrefixCache = struct {
         self.arc_served.append(self.allocator, .{
             .workload = e.cache_key,
             .module_key = if (e.module) |m| m.prefix_key else null,
+            .variant = if (e.module != null) 0 else e.variant,
             .has_tools = e.has_tools,
             .len = len,
             .hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(e.tokens[0..len])),
@@ -4884,12 +4971,12 @@ pub const HotPrefixCache = struct {
     }
 
     /// The longest served prefix `tokens` continues past; every such record is consumed.
-    fn arcTakeServed(self: *HotPrefixCache, workload: u64, module_key: ?u64, has_tools: bool, tokens: []const u32) usize {
+    fn arcTakeServed(self: *HotPrefixCache, workload: u64, module_key: ?u64, variant: u64, has_tools: bool, tokens: []const u32) usize {
         var longest: usize = 0;
         var i: usize = 0;
         while (i < self.arc_served.items.len) {
             const r = self.arc_served.items[i];
-            if (r.workload == workload and std.meta.eql(r.module_key, module_key) and r.has_tools == has_tools and r.len < tokens.len and
+            if (r.workload == workload and std.meta.eql(r.module_key, module_key) and r.variant == variant and r.has_tools == has_tools and r.len < tokens.len and
                 std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens[0..r.len])) == r.hash)
             {
                 longest = @max(longest, r.len);
@@ -4918,9 +5005,9 @@ pub const HotPrefixCache = struct {
     }
 
     fn recordArcGhost(self: *HotPrefixCache, e: *const Entry) void {
-        const prefix_key: u64 = if (e.module) |m| m.prefix_key else 0;
+        const prefix_key: u64 = if (e.module) |m| m.prefix_key else variantKey(0, e.variant);
         const key: ArcKey = .{
-            .boundary = if (e.module != null) e.boundary else boundary_mod.id(0, e.tokens, e.media, e.has_tools, e.quant_config),
+            .boundary = if (e.module != null) e.boundary else boundary_mod.id(prefix_key, e.tokens, e.media, e.has_tools, e.quant_config),
             .workload = e.cache_key,
             .module = e.module != null,
         };
@@ -4952,7 +5039,7 @@ pub const HotPrefixCache = struct {
     fn evictAtWithCancellation(self: *HotPrefixCache, lru_idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
         // A native record still waiting out its quiet period is written as it leaves RAM.
         const e = &self.entries.items[lru_idx];
-        if (self.native_quiet_ms > 0 and e.disk_dirty and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
+        if (self.native_quiet_ms > 0 and e.disk_dirty and e.variant == 0 and e.module == null and e.checked_out_by == null and !self.supersededNative(e))
             self.spillDeclinedToDisk(&e.snapshot, e.tokens, e.has_tools, e.media, e.ssm_checkpoints, if (e.media.len == 0) specCommits(&e.dflash, &e.mtp) else .{});
         var evicted = self.entries.swapRemove(lru_idx);
         const tokens_len = evicted.tokens.len;
@@ -16720,4 +16807,69 @@ test "SSD spec sidecar: decode-end MTP restores the missing row after restart" {
     tier.entries.items[idx].spec_mtp.?.tail_width += 1;
     try testing.expectEqual(@as(?usize, null), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
     try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 599, s, .mtp));
+}
+
+test "HotPrefixCache variant keying: variant 0 and variant 42 isolate identical token prefixes" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var hc = HotPrefixCache.init(testing.allocator, 8);
+    defer hc.deinit();
+
+    const prompt = [_]u32{ 10, 20, 30, 40, 50, 60 };
+    const query = [_]u32{ 10, 20, 30, 40, 50, 60, 70 };
+
+    // Build two distinct KV caches with recognizable values (base = 1.0, adapter variant 42 = 2.0).
+    var kv0 = try KVCache.init(testing.allocator, 1);
+    defer kv0.deinit();
+    var kv42 = try KVCache.init(testing.allocator, 1);
+    defer kv42.deinit();
+    {
+        const v1_vals: [6 * 4]f32 = @splat(1.0);
+        const v2_vals: [6 * 4]f32 = @splat(2.0);
+        const k1 = mlx.mlx_array_new_data(&v1_vals, &[_]c_int{ 1, 1, 6, 4 }, 4, .float32);
+        defer _ = mlx.mlx_array_free(k1);
+        const k2 = mlx.mlx_array_new_data(&v2_vals, &[_]c_int{ 1, 1, 6, 4 }, 4, .float32);
+        defer _ = mlx.mlx_array_free(k2);
+        var upd0 = try kv0.update(0, k1, k1, s, 0);
+        upd0.deinit();
+        var upd42 = try kv42.update(0, k2, k2, s, 0);
+        upd42.deinit();
+    }
+
+    // Commit only variant 0: variant 42 must miss, variant 0 must hit.
+    _ = try hc.commitWithMediaStateVariant(&kv0, &prompt, false, &.{}, 0, null, null, null, prompt.len, null, 0);
+    try testing.expectEqual(@as(usize, 6), hc.peekMatchedTokensForVariant(&query, false, kv0.config, false, 0));
+    try testing.expectEqual(@as(usize, 0), hc.peekMatchedTokensForVariant(&query, false, kv0.config, false, 42));
+
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var off: usize = 0;
+    const miss42 = try hc.lookupAndRestoreWithMediaVariant(&dst, &off, null, s, &query, false, &.{}, null, null, null, false, 42);
+    try testing.expectEqual(@as(usize, 0), miss42.matched);
+
+    // Commit variant 42 on the exact same tokens: must create a separate entry (not replace variant 0).
+    _ = try hc.commitWithMediaStateVariant(&kv42, &prompt, false, &.{}, 0, null, null, null, prompt.len, null, 42);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    try testing.expectEqual(@as(usize, 6), hc.peekMatchedTokensForVariant(&query, false, kv0.config, false, 0));
+    try testing.expectEqual(@as(usize, 6), hc.peekMatchedTokensForVariant(&query, false, kv0.config, false, 42));
+    try testing.expectEqual(@as(usize, 0), hc.peekMatchedTokensForVariant(&query, false, kv0.config, false, 99));
+
+    // Verify variant 0 restores 1.0 and variant 42 restores 2.0 (zero cross-variant contamination).
+    const hit0 = try hc.lookupAndRestoreWithMediaVariant(&dst, &off, null, s, &query, false, &.{}, null, null, null, false, 0);
+    try testing.expectEqual(@as(usize, 6), hit0.matched);
+    {
+        var view0 = try dst.denseView(0, s);
+        defer view0.deinit();
+        try mlx.check(mlx.mlx_array_eval(view0.k));
+        try testing.expectApproxEqAbs(@as(f32, 1.0), mlx.mlx_array_data_float32(view0.k).?[0], 1e-5);
+    }
+    const hit42 = try hc.lookupAndRestoreWithMediaVariant(&dst, &off, null, s, &query, false, &.{}, null, null, null, false, 42);
+    try testing.expectEqual(@as(usize, 6), hit42.matched);
+    {
+        var view42 = try dst.denseView(0, s);
+        defer view42.deinit();
+        try mlx.check(mlx.mlx_array_eval(view42.k));
+        try testing.expectApproxEqAbs(@as(f32, 2.0), mlx.mlx_array_data_float32(view42.k).?[0], 1e-5);
+    }
 }

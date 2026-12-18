@@ -2460,8 +2460,8 @@ pub fn auxFree(xfm: *const Transformer, snap: abi.Handle) void {
 /// `forwardBatchedDecode` / `forwardMoeBatchedDecode` for a served model: one row per slot at its own position, each
 /// slot's logits `[1, 1, vocab]` and, when `hidden_rows` is asked, its final-normed hidden `[1, 1, hidden]` (caller
 /// owns the slices and every array). The tick advances the slots' positions.
-/// A batched group serves ONE adapter: `batchVerdict` serializes any slot carrying one, so every row
-/// agrees and the first stands for the group. The assert is what makes that a contract, not a hope.
+/// A batched group serves ONE adapter: `decode.zig` partitions batchable slots by `(model, adapter_id)`,
+/// so every row agrees and the first stands for the group. The assert is what makes that a contract, not a hope.
 fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
     const a = ctxs[0].adapter_id;
     for (ctxs) |c| std.debug.assert(c.adapter_id == a);

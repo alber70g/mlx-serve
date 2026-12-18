@@ -18,6 +18,8 @@ const moe_affine4 = @import("../../../sdk/blocks/moe/moe_affine4.zig");
 const profile = @import("../../../engines/mlx/diag/profile.zig");
 const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.zig");
 const Trunk = @import("../trunk.zig").Trunk;
+const lora_state = @import("lora_state.zig");
+const moe_lora = @import("moe_lora.zig");
 const MAX_BATCH_ROWS = @import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const ProfClock = profile.ProfClock;
 const decodeProfileEnabled = profile.decodeProfileEnabled;
@@ -84,18 +86,23 @@ pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpW
 /// Gate/up/geglu/down of the shared expert. Only `.verify_rows` declines (null);
 /// the other primitives always project.
 pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_array, mw: *const MoeMlpWeights, widths: []const c_int) !?mlx.mlx_array {
+    const ll = self.activeLayerLora();
+    const has_gu_lora = ll != null and ll.?.hasSharedGateUp();
     var gate: mlx.mlx_array = .{ .ctx = null };
     var up: mlx.mlx_array = .{ .ctx = null };
     const xsh = mlx.getShape(x);
     const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
-    const batched_decode_gu = !self.spec_capture_ssm and xsh.len == 3 and xsh[0] >= 8 and xsh[1] == 1 and verifyQmmNaxAvailable();
+    const batched_decode_gu = !has_gu_lora and !self.spec_capture_ssm and xsh.len == 3 and xsh[0] >= 8 and xsh[1] == 1 and verifyQmmNaxAvailable();
     if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServes(rows)) {
         const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
         defer _ = mlx.mlx_array_free(both);
         if (batched_decode_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
             if (try swigluJoined(self.s, both)) |act| {
                 defer _ = mlx.mlx_array_free(act);
-                return self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths);
+                var down_j = (try self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths)) orelse return null;
+                errdefer _ = mlx.mlx_array_free(down_j);
+                if (ll) |l| try lora_state.addLinearDelta(&down_j, act, l.shared_down, self.s);
+                return down_j;
             }
         }
         gate = mlx.mlx_array_new();
@@ -112,9 +119,16 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
     }
     defer _ = mlx.mlx_array_free(gate);
     defer _ = mlx.mlx_array_free(up);
+    if (ll) |l| {
+        try lora_state.addLinearDelta(&gate, x, l.shared_gate, self.s);
+        try lora_state.addLinearDelta(&up, x, l.shared_up, self.s);
+    }
     const act = try self.computeGeglu(gate, up);
     defer _ = mlx.mlx_array_free(act);
-    return self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths);
+    var down = (try self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths)) orelse return null;
+    errdefer _ = mlx.mlx_array_free(down);
+    if (ll) |l| try lora_state.addLinearDelta(&down, act, l.shared_down, self.s);
+    return down;
 }
 
 pub fn moeSharedProject(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
@@ -484,21 +498,25 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     var shared_fused = false;
     var cost_arm: u8 = 4;
 
-    const cuda_fmt = if (mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp.mode, up_qp.mode, down_qp.mode, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
+    const ll = self.activeLayerLora();
+    const gu_lora = if (ll) |l| l.experts_gate_up else null;
+    const down_lora = if (ll) |l| l.experts_down else null;
+    const has_exp_lora = gu_lora != null or down_lora != null;
+    const cuda_fmt = if (!has_exp_lora and mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp.mode, up_qp.mode, down_qp.mode, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
-    if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
+    if (!has_exp_lora and moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
         try self.moeFp4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.mode, gate_qp.group_size, fp4_shared))
     {
         moe_reduced = true;
         shared_fused = fp4_shared != null;
         cost_arm = 1;
-    } else if (B * S == 1 and affine4Eligible(self.config, gate_qp, up_qp, down_qp) and
+    } else if (!has_exp_lora and B * S == 1 and affine4Eligible(self.config, gate_qp, up_qp, down_qp) and
         try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, null))
     {
         moe_reduced = true;
         shared_fused = shared_down != null;
         cost_arm = 1;
-    } else if (qwen4MoeRowsArm(B, S, K, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) and
+    } else if (!has_exp_lora and qwen4MoeRowsArm(B, S, K, (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0) and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null))
     {
@@ -592,7 +610,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         } else null;
         const int8_tiles = try self.w8a8.scan(sorted_inds, self.s);
         defer if (int8_tiles) |tiles| tiles.deinit();
-        var fused_act: ?mlx.mlx_array = if (int8_tiles) |tiles| try self.w8a8.expert(x_flat, mw.switch_gate_w, lhs_idx, tiles, self.s) else null;
+        var fused_act: ?mlx.mlx_array = if (gu_lora == null) (if (int8_tiles) |tiles| try self.w8a8.expert(x_flat, mw.switch_gate_w, lhs_idx, tiles, self.s) else null) else null;
         var mapped_gate: ?mlx.mlx_array = null;
         var mapped_up: ?mlx.mlx_array = null;
         errdefer {
@@ -616,7 +634,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             defer _ = mlx.mlx_array_free(row_map);
             try mlx.check(mlx.mlx_astype(&row_map, lhs_idx, .uint32, self.s));
             const clamp = swigluClampLimit(cfg.swiglu_limit, cfg.swiglu_clamp);
-            if (swigluFusedEnabled() and cfg.hidden_act == .silu and clamp != null and
+            if (gu_lora == null and swigluFusedEnabled() and cfg.hidden_act == .silu and clamp != null and
                 mw.gate_expert_scale.ctx == null and mw.up_expert_scale.ctx == null and
                 gate_qp.bits == up_qp.bits and gate_qp.group_size == up_qp.group_size)
             {
@@ -659,7 +677,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 }
             }
         }
-        if (fused_act == null and mapped_gate == null and input_view == null and mlx.cudaAvailable() and
+        if (gu_lora == null and fused_act == null and mapped_gate == null and input_view == null and mlx.cudaAvailable() and
             cfg.hidden_act == .silu and !cfg.swiglu_clamp and cfg.swiglu_limit == 0.0 and
             mw.up_expert_scale.ctx == null and
             gate_qp.mode == up_qp.mode and (gate_qp.mode == .nvfp4 or gate_qp.mode == .mxfp8))
@@ -689,7 +707,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             }
         }
 
-        if (fused_act == null and mapped_gate == null and input_view == null) {
+        if (gu_lora == null and fused_act == null and mapped_gate == null and input_view == null) {
             fused_act = (try self.ggufSwiGLU(x_rep, mw, gate_qp, up_qp, sorted_inds)) orelse
                 try ggufNaxSwiGLU(self, x_rep, mw, gate_qp, up_qp, sorted_inds);
         }
@@ -714,6 +732,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));
             try self.scaleExperts(&up_out, mw.up_expert_scale, sorted_inds);
 
+            if (gu_lora) |e| try moe_lora.addGateUpSorted(&gate_out, &up_out, x_flat, lhs_idx, sorted_inds, e, self.s);
             break :blk try self.computeGeglu(gate_out, up_out);
         };
         defer _ = mlx.mlx_array_free(expert_act);
@@ -754,6 +773,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         var down_squeezed = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(down_squeezed);
         try mlx.check(mlx.mlx_squeeze(&down_squeezed, down_3d, self.s)); // [N, hidden]
+        if (down_lora) |e| try moe_lora.addDownSorted(&down_squeezed, expert_act, sorted_inds, e, self.s);
 
         const verify_reduce = self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S);
         const fused_sum = if (verify_reduce)
@@ -787,7 +807,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             const bskh_shape = [_]c_int{ B, S, K, hidden };
             try mlx.check(mlx.mlx_reshape(&down_out, down_unsorted, &bskh_shape, 4, self.s));
         }
-    } else if (B * S == 1 and useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
+    } else if (!has_exp_lora and B * S == 1 and useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
         try self.moeDecodeGatherQmv(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
     {
         // ── Decode fast path: in-place gather-qmv kernel ──
@@ -804,7 +824,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer _ = mlx.mlx_array_free(x_exp);
         try mlx.check(mlx.mlx_reshape(&x_exp, expert_x, &exp_shape, 5, self.s));
 
-        const gguf_act = try ggufSwiGLURaw(self, x_exp, mw, gate_qp, up_qp, inds);
+        const gguf_act = if (gu_lora != null) null else try ggufSwiGLURaw(self, x_exp, mw, gate_qp, up_qp, inds);
         const expert_act = gguf_act orelse blk: {
             var gate_out_5d = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out_5d);
@@ -820,6 +840,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             defer _ = mlx.mlx_array_free(up_out);
             try mlx.check(mlx.mlx_squeeze(&up_out, up_out_5d, self.s));
 
+            if (gu_lora) |e| try moe_lora.addGateUpDecode(&gate_out, &up_out, expert_x, inds, e, self.s);
             break :blk try self.computeGeglu(gate_out, up_out);
         };
         defer _ = mlx.mlx_array_free(expert_act);
@@ -828,7 +849,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             if (shared_down) |sd| if (routed.gate_logit.ctx != null) .{ .down = sd, .logit = routed.gate_logit } else null else null
         else
             null;
-        if (try ggufDownReduce(self, expert_act, mw, down_qp, inds, norm_scores, gguf_sh)) |summed| {
+        if (if (down_lora == null) try ggufDownReduce(self, expert_act, mw, down_qp, inds, norm_scores, gguf_sh) else null) |summed| {
             _ = mlx.mlx_array_free(down_out);
             down_out = summed;
             moe_reduced = true;
@@ -845,6 +866,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             defer _ = mlx.mlx_array_free(down_5d);
             try gatherExpertMm(&down_5d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, inds, down_qp.bits, down_qp.group_size, down_qp.mode, false, self.s);
             try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
+            if (down_lora) |e| try moe_lora.addDownDecode(&down_out, expert_act, inds, e, self.s);
         }
     }
 
