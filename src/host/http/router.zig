@@ -43,7 +43,6 @@ const handleTranscriptions = @import("../api/audio.zig").handleTranscriptions;
 const handleSpeech = @import("../api/audio.zig").handleSpeech;
 const handleGen = @import("../media_jobs/http.zig").handleGen;
 const handleDecision = @import("../media_jobs/http.zig").handleDecision;
-const handleDecisionImage = @import("../media_jobs/http.zig").handleDecisionImage;
 const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelStrict;
 const handleProps = @import("../api/props.zig").handleProps;
 const handlePropsNoModel = @import("../api/props.zig").handlePropsNoModel;
@@ -121,7 +120,6 @@ const ROUTE_PATHS = [_][]const u8{
     "/launch",
     "/metrics",
     "/metrics.json",
-    "/predict",
     "/props",
     "/tokenize",
     "/v1/3d/generations",
@@ -135,7 +133,6 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/completions",
     "/v1/decisions",
     "/v1/systemone",
-    "/v1/systemone/image",
     "/v1/embeddings",
     "/v1/images/edits",
     "/v1/images/generations",
@@ -182,7 +179,7 @@ pub const max_media_request_bytes: usize = 512 * 1024 * 1024;
 /// A coding agent keeps its screenshots in the history, as base64: chat takes what media takes.
 pub const max_request_bytes: usize = max_media_request_bytes;
 
-/// A decision body is a small text prompt plus at most 16 images, as base64 or form files.
+/// A decision body is a small text prompt plus at most 16 images, as base64 or data URLs.
 pub const max_decision_request_bytes: usize = 64 * 1024 * 1024;
 pub const max_cache_transfer_body_bytes: usize = 4 * 1024 * 1024 * 1024;
 pub const max_cache_export_bytes: usize = max_cache_transfer_body_bytes;
@@ -197,7 +194,7 @@ pub fn maxRequestBytesFor(target: []const u8) usize {
     if (cache_rdma.isRdmaPath(path)) return 1024 * 1024;
     for ([_][]const u8{ "/v1/images/", "/v1/video/", "/v1/audio/", "/v1/3d/" }) |p|
         if (std.mem.startsWith(u8, path, p)) return max_media_request_bytes;
-    if (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone") or isRoute(path, "/predict") or isRoute(path, "/v1/systemone/image")) return max_decision_request_bytes;
+    if (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone")) return max_decision_request_bytes;
     return max_request_bytes;
 }
 
@@ -803,14 +800,10 @@ pub fn handleConnection(
         // A language model that speaks (LFM3-Audio) answers here itself; media TTS backends go through the gen path.
         const speaks = if (lm.config) |c| c.speech() != null else false;
         if (speaks) try handleSpeech(allocator, stream, body, lm) else try handleGen(allocator, stream, body, lm, .speech);
-    } else if (std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone") or isRoute(path, "/predict"))) {
+    } else if (std.mem.eql(u8, method, "POST") and (isRoute(path, "/v1/decisions") or isRoute(path, "/v1/systemone"))) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
-        try handleDecision(allocator, stream, body, lm, if (isRoute(path, "/predict")) .predict else .decisions);
-    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/systemone/image")) {
-        const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
-        const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
-        try handleDecisionImage(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
+        try handleDecision(allocator, stream, body, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/music-generations")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
@@ -876,8 +869,8 @@ fn isStatusRoute(method: []const u8, path: []const u8) bool {
 fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     if (std.mem.eql(u8, method, "POST")) {
         const routes = [_][]const u8{
-            "/v1/chat/completions", "/v1/completions", "/v1/messages",
-            "/v1/responses",        "/api/chat",       "/api/generate",
+            "/v1/chat/completions",     "/v1/completions", "/v1/messages",
+            "/v1/responses",            "/api/chat",       "/api/generate",
             "/v1/audio/transcriptions",
         };
         for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
@@ -898,10 +891,7 @@ fn isResident(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
 /// What the handler at `path` would refuse `body` for before reading the model, or null: the handler's own check.
 fn bodyRejectReason(allocator: std.mem.Allocator, path: []const u8, body: []const u8) ?[]const u8 {
     const check: *const fn (std.json.ObjectMap) ?[]const u8 =
-        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason
-        else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason
-        else return null;
+        if (std.mem.eql(u8, path, "/v1/chat/completions")) chat_completions_api.messagesRejectReason else if (std.mem.eql(u8, path, "/v1/messages")) anthropic_api.messagesRejectReason else if (std.mem.eql(u8, path, "/v1/completions")) completions_api.promptRejectReason else return null;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return "Invalid JSON in request body";
     defer parsed.deinit();
     if (parsed.value != .object) return "Request body must be a JSON object";
@@ -1108,8 +1098,7 @@ test "request body cap is per route: media bodies are base64 frame payloads" {
         try std.testing.expectEqual(max_request_bytes, maxRequestBytesFor(p));
     try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/v1/decisions"));
     try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/v1/decisions?x=1"));
-    try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/predict"));
-    try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/v1/systemone/image"));
+    try std.testing.expectEqual(max_decision_request_bytes, maxRequestBytesFor("/v1/systemone"));
 }
 
 test "the chat body cap admits an agent session that keeps its screenshots" {

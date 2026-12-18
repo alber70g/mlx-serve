@@ -4,8 +4,9 @@
 //! answered on its own.
 
 const std = @import("std");
-const env = @import("../../env.zig");
 const log = @import("../../sdk/util/log.zig");
+const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
+const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 const mrope = @import("../../sdk/vision/mrope.zig");
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const contract = @import("../api/decisions.zig");
@@ -20,13 +21,11 @@ const requests = @import("../gpu_thread/requests.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 
-/// How long the inference thread waits for more decision requests to join a pass (`MLX_SERVE_DECISION_BATCH_WINDOW_US`).
-pub fn batchWindowUs() u32 {
-    return env.int(.MLX_SERVE_DECISION_BATCH_WINDOW_US, u32, 3000);
-}
-
-/// The working set a text pass bills to admission.
+/// Floor for the working set a decision pass bills to admission.
 const PEAK_BYTES: u64 = 256 << 20;
+const WAVE_MAX_ROWS: usize = 64;
+const WAVE_MAX_TOKENS: usize = 8192;
+const ROW_MAX_TAIL: usize = 2048;
 
 pub const Job = struct {
     allocator: std.mem.Allocator,
@@ -42,8 +41,8 @@ pub const Job = struct {
     images: []chat_mod.ImageData = &.{},
     vision_items: []requests.VisionItem = &.{},
     vision_keys: []u64 = &.{},
-    /// Names the prefix's images (0: a text prefix); the prefix's M-RoPE table `[3 × prefix.len]` and decode delta.
-    media_hash: u64 = 0,
+    /// Media spans inside `prefix` (empty: a text prefix); the prefix's M-RoPE table `[3 × prefix.len]` and decode delta.
+    media_spans: []MediaSpan = &.{},
     mrope_pos: []i32 = &.{},
     mrope_delta: i32 = 0,
     /// Each question's option probabilities (views of `flat`), filled by the pass.
@@ -61,18 +60,58 @@ pub const Job = struct {
         a.free(self.images);
         a.free(self.vision_items);
         a.free(self.vision_keys);
+        a.free(self.media_spans);
         a.free(self.mrope_pos);
         a.free(self.probs);
         a.free(self.flat);
         self.req.deinit();
     }
 
-    /// What its pass bills to admission (`GenRequest.peak_bytes`): a text pass's working set, plus each image's
-    /// pixel values, the tower's input on the GPU.
-    pub fn peakBytes(self: *const Job) u64 {
-        var n = PEAK_BYTES;
-        for (self.images) |im| n += im.pixels.len;
+    /// Bytes the decoded images occupy as GPU encoder inputs.
+    pub fn imageBytes(self: *const Job) u64 {
+        var n: u64 = 0;
+        for (self.images) |im| n +|= im.pixels.len;
         return n;
+    }
+
+    /// Widest wave's branch KV, QSA history and QSA rings under the trunk's wave bounds.
+    pub fn waveWorkingBytes(self: *const Job, cfg: *const ModelConfig) u64 {
+        var worst_rows: usize = 0;
+        var worst_tokens: usize = 0;
+        var at: usize = 0;
+        while (at < self.suffixes.len) {
+            const start = at;
+            var tokens: usize = 0;
+            while (at < self.suffixes.len and at - start < WAVE_MAX_ROWS) : (at += 1) {
+                const tl = @min(self.suffixes[at].len, ROW_MAX_TAIL);
+                if (at > start and tokens + tl > WAVE_MAX_TOKENS) break;
+                tokens += tl;
+            }
+            const rows = at - start;
+            if (rows > worst_rows) worst_rows = rows;
+            if (tokens > worst_tokens) worst_tokens = tokens;
+        }
+        var max_suffix: usize = 0;
+        for (self.suffixes) |s| max_suffix = @max(max_suffix, s.len);
+        const branch_toks: u64 = @max(worst_tokens, max_suffix);
+        const per_tok = cfg.kvBytesPerToken() +| cfg.qsaHistoryBytesPerToken();
+        return branch_toks *| per_tok +| @as(u64, worst_rows) *| cfg.qsaRingBytes();
+    }
+
+    /// Longest suffix length in tokens, for the admission guard's `max_tokens`.
+    pub fn maxSuffixTokens(self: *const Job) u32 {
+        var m: usize = 0;
+        for (self.suffixes) |s| m = @max(m, s.len);
+        return @intCast(@min(m, std.math.maxInt(u32)));
+    }
+
+    /// Model-config-derived peak working set billed to admission (`GenRequest.peak_bytes`): prefix dense KV + QSA
+    /// history + widest wave's branch KV and QSA rings + decoded image pixel bytes, floored by `PEAK_BYTES`.
+    pub fn peakBytes(self: *const Job) u64 {
+        const cfg = self.lm.config orelse return @max(PEAK_BYTES, self.imageBytes());
+        const per_tok = cfg.kvBytesPerToken() +| cfg.qsaHistoryBytesPerToken();
+        const prefix_bytes = @as(u64, self.prefix.len) *| per_tok;
+        return @max(PEAK_BYTES, prefix_bytes +| self.waveWorkingBytes(cfg) +| self.imageBytes());
     }
 
     /// The tokens the request's prompts hold, its shared prefix counted once.
@@ -84,16 +123,15 @@ pub const Job = struct {
 
     /// The prefix's images as the engine reads them; null for a text prefix.
     fn vision(self: *const Job) ?mlx_engine.DecisionVision {
-        if (self.media_hash == 0) return null;
-        return .{ .items = self.vision_items, .item_keys = self.vision_keys, .mrope_pos = self.mrope_pos, .mrope_delta = self.mrope_delta, .media_hash = self.media_hash };
+        if (self.media_spans.len == 0) return null;
+        return .{ .items = self.vision_items, .item_keys = self.vision_keys, .mrope_pos = self.mrope_pos, .mrope_delta = self.mrope_delta, .media = self.media_spans };
     }
 };
 
-/// The job for a decision body and a form's image files (`extra_images`, laid out after the body's own `images`, so
-/// the transcript's `[image N]` count them right), or null once a refusal was sent (a malformed body, an image that
-/// does not decode, a prompt past the context).
-pub fn prepare(a: std.mem.Allocator, conn: *Conn, lm: *LoadedModel, body: []const u8, route: contract.Route, extra_images: []const []const u8, ctx_limit: usize) !?Job {
-    const req = switch (try contract.parse(a, body, route)) {
+/// The job for a decision body, or null once a refusal was sent (a malformed body, an image that does not decode, a
+/// prompt past the context).
+pub fn prepare(a: std.mem.Allocator, conn: *Conn, lm: *LoadedModel, body: []const u8, ctx_limit: usize) !?Job {
+    const req = switch (try contract.parse(a, body)) {
         .ok => |r| r,
         .bad => |b| {
             try gen.sendTypedError(conn, b.status, "invalid_request_error", b.message());
@@ -101,14 +139,14 @@ pub fn prepare(a: std.mem.Allocator, conn: *Conn, lm: *LoadedModel, body: []cons
         },
     };
     var job: Job = .{ .allocator = a, .conn = conn, .lm = lm, .req = req };
-    build(&job, if (route == .predict) 422 else 400, extra_images, ctx_limit) catch |e| {
+    build(&job, ctx_limit) catch |e| {
         job.deinit();
         return if (e == error.Responded) null else e;
     };
     return job;
 }
 
-fn build(job: *Job, status: u16, extra_images: []const []const u8, ctx_limit: usize) !void {
+fn build(job: *Job, ctx_limit: usize) !void {
     const a = job.allocator;
     const req = &job.req;
     const tok = job.lm.tokenizer orelse return respond(job.conn, 500, null, "this model has no tokenizer");
@@ -118,11 +156,11 @@ fn build(job: *Job, status: u16, extra_images: []const []const u8, ctx_limit: us
         else => return e,
     };
     if (max_options > job.labels.count)
-        return refuse(job.conn, status, "this model's tokenizer spells one-token codes for at most {d} options per choice; a question has {d}", .{ job.labels.count, max_options });
-    const n_img = req.images.len + extra_images.len;
-    if (n_img > contract.MAX_IMAGES) return refuse(job.conn, status, "a request takes at most {d} images, got {d}", .{ contract.MAX_IMAGES, n_img });
+        return refuse(job.conn, 400, "this model's tokenizer spells one-token codes for at most {d} options per choice; a question has {d}", .{ job.labels.count, max_options });
+    const n_img = req.images.len;
+    if (n_img > contract.MAX_IMAGES) return refuse(job.conn, 400, "a request takes at most {d} images, got {d}", .{ contract.MAX_IMAGES, n_img });
     if (n_img > 0) {
-        try buildVisionPrefix(job, tok, status, extra_images, ctx_limit);
+        try buildVisionPrefix(job, tok, ctx_limit);
     } else {
         const prefix_text = try contract.renderPrefix(a, req.header(), req.state);
         defer a.free(prefix_text);
@@ -137,7 +175,7 @@ fn build(job: *Job, status: u16, extra_images: []const []const u8, ctx_limit: us
         const ids = try tok.encode(a, text);
         job.suffixes[qi * orders + o] = ids;
         if (job.prefix.len + ids.len > ctx_limit)
-            return refuse(job.conn, status, "the prompt for question {d} is {d} tokens, past the model's {d}-token context (token budget)", .{ qi, job.prefix.len + ids.len, ctx_limit });
+            return refuse(job.conn, 400, "the prompt for question {d} is {d} tokens, past the model's {d}-token context (token budget)", .{ qi, job.prefix.len + ids.len, ctx_limit });
     };
     var options: usize = 0;
     for (req.questions) |q| options += q.options.len;
@@ -152,13 +190,13 @@ fn build(job: *Job, status: u16, extra_images: []const []const u8, ctx_limit: us
 
 /// The prefix with images: the header, each image as `vision_start, image × its rows, vision_end`, then a newline
 /// and the state; the images decoded here and the prefix's M-RoPE table built over it.
-fn buildVisionPrefix(job: *Job, tok: *const Tokenizer, status: u16, extra_images: []const []const u8, ctx_limit: usize) !void {
+fn buildVisionPrefix(job: *Job, tok: *const Tokenizer, ctx_limit: usize) !void {
     const a = job.allocator;
     const req = &job.req;
     const cfg = job.lm.config.?;
     if (!mlx_engine.facts(job.lm).images or !cfg.qwen_vision or cfg.image_token_id == 0 or cfg.vision_start_token_id == 0 or cfg.vision_end_token_id == 0)
-        return refuse(job.conn, status, "this model has no vision encoder loaded", .{});
-    const n = req.images.len + extra_images.len;
+        return refuse(job.conn, 400, "this model has no vision encoder loaded", .{});
+    const n = req.images.len;
     const vp = prepare_mod.visionPreprocFromConfig(cfg);
     var images: std.ArrayList(chat_mod.ImageData) = .empty;
     errdefer {
@@ -167,24 +205,24 @@ fn buildVisionPrefix(job: *Job, tok: *const Tokenizer, status: u16, extra_images
     }
     try images.ensureTotalCapacityPrecise(a, n);
     for (0..n) |i| {
-        const decoded = if (i < req.images.len) try decodeText(a, req.images[i], vp) else decode_mod.decodeImageToPixels(a, extra_images[i - req.images.len], vp);
+        const decoded = try decodeText(a, req.images[i], vp);
         // Numbered from 1, as the transcript's `[image N]`.
         const im = decoded orelse
-            return refuse(job.conn, status, "image {d} could not be decoded: send a PNG, JPEG, WebP, GIF or BMP as base64 or a data:image/...;base64, URL", .{i + 1});
+            return refuse(job.conn, 400, "image {d} could not be decoded: send a PNG, JPEG, WebP, GIF or BMP as base64 or a data:image/...;base64, URL", .{i + 1});
         if (im.grid_h == 0 or im.grid_w == 0) {
             a.free(im.pixels);
-            return refuse(job.conn, status, "image {d} decoded to no patch grid", .{i + 1});
+            return refuse(job.conn, 400, "image {d} decoded to no patch grid", .{i + 1});
         }
         images.appendAssumeCapacity(im);
     }
     job.images = try images.toOwnedSlice(a);
     job.vision_items = try a.alloc(requests.VisionItem, n);
     job.vision_keys = try a.alloc(u64, n);
+    job.media_spans = try a.alloc(MediaSpan, n);
     for (job.images, job.vision_items, job.vision_keys) |im, *item, *key| {
         item.* = .{ .image = .{ .pixels = im.pixels, .width = im.width, .height = im.height, .grid_h = im.grid_h, .grid_w = im.grid_w } };
         key.* = pieceKey(item.*);
     }
-    job.media_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(job.vision_keys)) | 1;
 
     const header_ids = try tok.encode(a, req.header());
     defer a.free(header_ids);
@@ -197,20 +235,21 @@ fn buildVisionPrefix(job: *Job, tok: *const Tokenizer, status: u16, extra_images
     // The splice fills every media placeholder with an image row, and the M-RoPE table reads the vision markers.
     for ([_]u32{ cfg.image_token_id, cfg.video_token_id, cfg.audio_token_id, cfg.vision_start_token_id, cfg.vision_end_token_id }) |id| {
         if (id != 0 and std.mem.indexOfScalar(u32, state_ids, id) != null)
-            return refuse(job.conn, status, "the state holds a vision or media placeholder token, which only an image may carry", .{});
+            return refuse(job.conn, 400, "the state holds a vision or media placeholder token, which only an image may carry", .{});
     }
     var ids: std.ArrayList(u32) = .empty;
     errdefer ids.deinit(a);
     try ids.appendSlice(a, header_ids);
-    for (job.images) |im| {
+    for (job.images, 0..) |im, k| {
         try ids.append(a, cfg.vision_start_token_id);
+        job.media_spans[k] = .{ .start = @intCast(ids.items.len), .key = job.vision_keys[k] | 1 };
         try ids.appendNTimes(a, cfg.image_token_id, (im.grid_h * im.grid_w) / (cfg.qv_merge * cfg.qv_merge));
         try ids.append(a, cfg.vision_end_token_id);
     }
     try ids.appendSlice(a, state_ids);
     job.prefix = try ids.toOwnedSlice(a);
     if (job.prefix.len > ctx_limit)
-        return refuse(job.conn, status, "the state and its images are {d} tokens, past the model's {d}-token context (token budget)", .{ job.prefix.len, ctx_limit });
+        return refuse(job.conn, 400, "the state and its images are {d} tokens, past the model's {d}-token context (token budget)", .{ job.prefix.len, ctx_limit });
 
     var grids: [contract.MAX_IMAGES]mrope.ImageGrid = undefined;
     for (job.images, grids[0..n]) |im, *g| g.* = .{ .t = 1, .h = im.grid_h, .w = im.grid_w };
@@ -269,7 +308,7 @@ pub fn runMany(ctxs: []const *anyopaque) void {
     for (live[0..n]) |job| {
         prompts += job.suffixes.len;
         // Images splice only into a prefix prefilled alone (`forwardAlone`), never into a pooled row.
-        if (job.req.questions.len > 1 or job.media_hash != 0) {
+        if (job.req.questions.len > 1 or job.media_spans.len > 0) {
             const v = job.vision();
             score(&.{job}, job.prefix, job.suffixes, if (v) |*x| x else null);
         } else {
@@ -363,4 +402,58 @@ fn send(job: *Job) void {
     };
     defer a.free(body);
     gen.sendBytesJson(job.conn, a, body) catch |e| log.warn("[decision] response not sent: {s}\n", .{@errorName(e)});
+}
+
+// ── tests ──
+
+test "trunk decision peakBytes scales with prefix KV, QSA history, wave branches and images, floored at PEAK_BYTES" {
+    const testing = std.testing;
+    var cfg: ModelConfig = .{
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .indexer_n_heads = 4,
+        .indexer_head_dim = 128,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+    };
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+
+    // Small prompt stays floored at PEAK_BYTES.
+    var small_prefix: [64]u32 = @splat(1);
+    var small_suf: [16]u32 = @splat(2);
+    var small_sufs = [_][]const u32{&small_suf};
+    var small_job: Job = .{
+        .allocator = testing.allocator,
+        .conn = undefined,
+        .lm = &lm,
+        .req = undefined,
+        .prefix = &small_prefix,
+        .suffixes = &small_sufs,
+    };
+    try testing.expectEqual(PEAK_BYTES, small_job.peakBytes());
+
+    // Long prefix + wide wave + decoded image pixels exceed the floor and sum all terms.
+    const big_prefix = try testing.allocator.alloc(u32, 16_384);
+    defer testing.allocator.free(big_prefix);
+    const big_suf = try testing.allocator.alloc(u32, 256);
+    defer testing.allocator.free(big_suf);
+    var sufs: [16][]const u32 = @splat(big_suf);
+    var img_buf: [1024]u8 = @splat(0);
+    var imgs = [_]chat_mod.ImageData{.{ .pixels = &img_buf, .width = 16, .height = 16 }};
+    var big_job: Job = .{
+        .allocator = testing.allocator,
+        .conn = undefined,
+        .lm = &lm,
+        .req = undefined,
+        .prefix = big_prefix,
+        .suffixes = &sufs,
+        .images = &imgs,
+    };
+    const per_tok = cfg.kvBytesPerToken() + cfg.qsaHistoryBytesPerToken();
+    const expected = @as(u64, 16_384) * per_tok + @as(u64, 16 * 256) * per_tok + 16 * cfg.qsaRingBytes() + img_buf.len;
+    try testing.expect(expected > PEAK_BYTES);
+    try testing.expectEqual(expected, big_job.peakBytes());
 }

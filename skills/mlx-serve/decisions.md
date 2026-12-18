@@ -70,16 +70,6 @@ Two families share this endpoint (also available as `POST /v1/systemone`):
   message's `content` or a tool output's `output` adds its image too; the
   transcript marks it `[image N]`, N counting the top-level `images` first. A
   question's `instructions` cannot carry an image: every question sees them all.
-- `POST /v1/systemone/image` takes the same decision as `multipart/form-data`:
-  the JSON body in a `request` part and the pictures as `image` file parts (up to
-  16, in form order), so a browser can send a canvas blob without base64:
-
-```js
-const form = new FormData();
-form.append("request", JSON.stringify({ model, state, questions }));
-form.append("image", await canvas.convertToBlob(), "board.png");
-const answer = await (await fetch(`${BASE}/v1/systemone/image`, { method: "POST", body: form })).json();
-```
 
 ## Response
 

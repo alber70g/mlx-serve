@@ -118,6 +118,7 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
     }
     pool_cap.restore();
     req.model.gen_busy = false;
+    if (req.decision and req.model.prefix_cache != null) scheduler_mod.publishHotCacheResidency(sch);
     // Return the generation's transients to the OS. MLX parks freed buffers
     // in its allocator cache (RSS stays), and unlike chat decode (which
     // clears every 256 steps in generate.zig) a media gen frees tens of GB

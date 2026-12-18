@@ -2320,6 +2320,34 @@ pub const HotPrefixCache = struct {
         );
     }
 
+    /// Prefix-only restore for callers that append their own branches after `prompt_ids` (decision passes):
+    /// allows an exact full-length restore without re-forwarding the final token, and skips spec sidecars and checkout.
+    pub fn lookupAndRestorePrefix(
+        self: *HotPrefixCache,
+        target_cache: *KVCache,
+        target_moe_seq_offset: *usize,
+        target_ssm_entries: ?[]SSMCacheEntry,
+        s: mlx.mlx_stream,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+    ) !LookupResult {
+        return self.lookupAndRestoreInternal(
+            target_cache,
+            target_moe_seq_offset,
+            target_ssm_entries,
+            s,
+            prompt_ids,
+            has_tools,
+            media,
+            null,
+            null,
+            null,
+            false,
+            true,
+        );
+    }
+
     pub fn lookupAndRestoreWithMedia(
         self: *HotPrefixCache,
         target_cache: *KVCache,
@@ -2335,6 +2363,37 @@ pub const HotPrefixCache = struct {
         /// `releaseCheckout` on every path that ends the slot).
         slot_id: ?usize,
         skip: bool,
+    ) !LookupResult {
+        return self.lookupAndRestoreInternal(
+            target_cache,
+            target_moe_seq_offset,
+            target_ssm_entries,
+            s,
+            prompt_ids,
+            has_tools,
+            media,
+            dflash_target,
+            mtp_target,
+            slot_id,
+            skip,
+            false,
+        );
+    }
+
+    fn lookupAndRestoreInternal(
+        self: *HotPrefixCache,
+        target_cache: *KVCache,
+        target_moe_seq_offset: *usize,
+        target_ssm_entries: ?[]SSMCacheEntry,
+        s: mlx.mlx_stream,
+        prompt_ids: []const u32,
+        has_tools: bool,
+        media: []const MediaSpan,
+        dflash_target: ?DflashTarget,
+        mtp_target: ?DflashTarget,
+        slot_id: ?usize,
+        skip: bool,
+        allow_full: bool,
     ) !LookupResult {
         self.last_restored_used = null;
         self.last_restored_disk_id = null;
@@ -2394,8 +2453,10 @@ pub const HotPrefixCache = struct {
                     const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse break :blk 0;
                     break :blk cp.pos;
                 } else 0;
-                // A stored entry can carry a checkpoint at exactly this prompt's length; restoring it leaves nothing to forward.
-                const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @as(u32, @intCast(prompt_ids.len -| 1)), media) orelse break :disk;
+                // A stored entry can carry a checkpoint at exactly this prompt's length; chat leaves a token to forward,
+                // while prefix callers (`allow_full`) append their own branches after it.
+                const disk_cap: u32 = @intCast(if (allow_full) prompt_ids.len else prompt_ids.len -| 1);
+                const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, disk_cap, media) orelse break :disk;
                 const disk_cp = hm.cp;
                 if (@as(usize, disk_cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) break :disk;
                 const sw = io_util.Stopwatch.init(d.io);
@@ -2428,7 +2489,7 @@ pub const HotPrefixCache = struct {
                 const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp);
                 return .{
                     .matched = restored,
-                    .full_match = false,
+                    .full_match = restored == prompt_ids.len,
                     // The spec sidecar of the entry the TRUNK came from: `dm` ranks by raw
                     // length, `hm` by restorable checkpoint, so they routinely differ.
                     .dflash_base = diskRestoreSpec(d, hm.idx, dflash_target, restored, s, .dflash),
@@ -2449,7 +2510,7 @@ pub const HotPrefixCache = struct {
             // cold miss.
             const effective: usize = usable;
             const full_match = effective == prompt_ids.len;
-            const final_len: usize = if (full_match and effective > 1) effective - 1 else effective;
+            const final_len: usize = if (!allow_full and full_match and effective > 1) effective - 1 else effective;
             const sw = io_util.Stopwatch.init(d.io);
             d.restorePrefixInto(target_cache, dm.idx, @intCast(final_len), s) catch |err| {
                 log.warn("  [disk-cache] restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
@@ -2507,13 +2568,13 @@ pub const HotPrefixCache = struct {
             return .{ .matched = 0, .full_match = false };
         }
         // A full reuse re-forwards the last token; a one-token prompt has nothing before it.
-        if (prompt_ids.len == 1) {
+        if (!allow_full and prompt_ids.len == 1) {
             try target_cache.truncate(0, s);
             if (target_ssm_entries) |entries| resetSsmEntries(entries);
             target_moe_seq_offset.* = 0;
             return .{ .matched = 0, .full_match = false };
         }
-        const would_full = m.shared == prompt_ids.len and m.shared > 1;
+        const would_full = !allow_full and m.shared == prompt_ids.len and m.shared > 1;
         const restore_cap: usize = blk: {
             if (target_ssm_entries == null or !would_full) break :blk m.shared;
             const cps = e.ssm_checkpoints orelse break :blk m.shared;
@@ -2626,7 +2687,8 @@ pub const HotPrefixCache = struct {
         }
 
         const full_match = effective_matched == prompt_ids.len;
-        const final_len: usize = if (full_match and effective_matched > 1) effective_matched - 1 else effective_matched;
+        const full_reuse = !allow_full and full_match and effective_matched > 1;
+        const final_len: usize = if (full_reuse) effective_matched - 1 else effective_matched;
 
         // ALWAYS clamp the restored cache to the matched length. The old guard
         // (`final_len < e.tokens.len`) skipped this on a WHOLE-entry match — but a
@@ -2645,7 +2707,6 @@ pub const HotPrefixCache = struct {
         // A hit on a shared system prompt does not identify a returning conversation.
         if (arcReuse(effective_matched, e.tokens.len)) e.arc_list = .frequent;
 
-        const full_reuse = full_match and effective_matched > 1;
         const matched = if (full_reuse) effective_matched - 1 else effective_matched;
         if (full_reuse) {
             target_moe_seq_offset.* = matched;
@@ -16175,5 +16236,113 @@ test "HotPrefixCache module: claimCovering checks session tip even when older bo
         other_variant.variant = 99;
         try testing.expectEqual(@as(?ModuleCommit, null), hc.claimCovering(other_variant, ids[0..512], &.{}, false, dense, 7));
         try testing.expectEqual(tip_before.seq, hc.sessionTip(7).?.seq);
+    }
+}
+
+test "HotPrefixCache lookupAndRestorePrefix: exact-match single-checkpoint SSM restores whole prefix while lookupAndRestore clamps" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const prompt = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    var live = pcBuildHybrid(s, 111.0, 222.0);
+    defer pcFreeHybrid(&live);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    var src_kv = try KVCache.init(testing.allocator, 3);
+    defer src_kv.deinit();
+    try testFillCache(&src_kv, s, 3, prompt.len);
+
+    const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &live, prompt.len, s);
+    _ = try hc.commitWithState(&src_kv, &prompt, false, &.{}, cps, null, null);
+
+    // Chat lookup clamps exact matches to prompt.len - 1, so the single checkpoint at prompt.len yields 0.
+    {
+        var kv = try KVCache.init(testing.allocator, 3);
+        defer kv.deinit();
+        var ssm = pcEmptySsm();
+        defer pcFreeHybrid(&ssm);
+        var off: usize = 0;
+        const chat_res = try hc.lookupAndRestore(&kv, &off, &ssm, s, &prompt, false, &.{}, null, null);
+        try testing.expectEqual(@as(usize, 0), chat_res.matched);
+        try testing.expectEqual(@as(usize, 0), off);
+    }
+
+    // Prefix lookup (`allow_full = true`) restores the exact full-length checkpoint and KV.
+    {
+        var kv = try KVCache.init(testing.allocator, 3);
+        defer kv.deinit();
+        var ssm = pcEmptySsm();
+        defer pcFreeHybrid(&ssm);
+        var off: usize = 0;
+        const pfx_res = try hc.lookupAndRestorePrefix(&kv, &off, &ssm, s, &prompt, false, &.{});
+        try testing.expectEqual(prompt.len, pfx_res.matched);
+        try testing.expect(pfx_res.full_match);
+        try testing.expectEqual(prompt.len, off);
+        try testing.expectEqual(prompt.len, kv.step);
+        try testing.expectEqualStrings("", try pcSsmDiffField(s, &live, &ssm));
+    }
+}
+
+test "HotPrefixCache lookupAndRestorePrefix: MediaSpan isolates distinct equal-size images on identical token ids" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const prompt = [_]u32{ 1, 2, 3, 900, 901, 901, 902, 7 };
+    const media_a = [_]MediaSpan{.{ .start = 4, .key = 0xA1 }};
+    const media_b = [_]MediaSpan{.{ .start = 4, .key = 0xB1 }};
+
+    var live_a = pcBuildHybrid(s, 10.0, 20.0);
+    defer pcFreeHybrid(&live_a);
+    var live_b = pcBuildHybrid(s, 30.0, 40.0);
+    defer pcFreeHybrid(&live_b);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    // Commit image A at pos = prompt.len.
+    {
+        var kv = try KVCache.init(testing.allocator, 3);
+        defer kv.deinit();
+        try testFillCache(&kv, s, 3, prompt.len);
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+        cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &live_a, prompt.len, s);
+        _ = try hc.commitWithMediaState(&kv, &prompt, false, &media_a, 1, cps, null, null, prompt.len, null);
+    }
+
+    // Lookup under image B or plain text must not match image A's entry.
+    for ([_][]const MediaSpan{ &media_b, &.{} }) |other| {
+        var kv = try KVCache.init(testing.allocator, 3);
+        defer kv.deinit();
+        var ssm = pcEmptySsm();
+        defer pcFreeHybrid(&ssm);
+        var off: usize = 0;
+        const miss = try hc.lookupAndRestorePrefix(&kv, &off, &ssm, s, &prompt, false, other);
+        try testing.expectEqual(@as(usize, 0), miss.matched);
+    }
+
+    // Commit image B: coexists beside image A and each restores its own SSM state.
+    {
+        var kv = try KVCache.init(testing.allocator, 3);
+        defer kv.deinit();
+        try testFillCache(&kv, s, 3, prompt.len);
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+        cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &live_b, prompt.len, s);
+        _ = try hc.commitWithMediaState(&kv, &prompt, false, &media_b, 1, cps, null, null, prompt.len, null);
+    }
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+
+    for ([_]struct { m: []const MediaSpan, want: *const [3]SSMCacheEntry }{
+        .{ .m = &media_a, .want = &live_a },
+        .{ .m = &media_b, .want = &live_b },
+    }) |case| {
+        var kv = try KVCache.init(testing.allocator, 3);
+        defer kv.deinit();
+        var ssm = pcEmptySsm();
+        defer pcFreeHybrid(&ssm);
+        var off: usize = 0;
+        const hit = try hc.lookupAndRestorePrefix(&kv, &off, &ssm, s, &prompt, false, case.m);
+        try testing.expectEqual(prompt.len, hit.matched);
+        try testing.expect(hit.full_match);
+        try testing.expectEqualStrings("", try pcSsmDiffField(s, case.want, &ssm));
     }
 }

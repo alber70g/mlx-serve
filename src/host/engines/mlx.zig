@@ -16,6 +16,7 @@ const params = @import("../gpu_thread/params.zig");
 const requests = @import("../gpu_thread/requests.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const Stream = @import("stream.zig").Stream;
+const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 
 pub const Slot = handles.Slot;
 pub const Err = ?[]const u8;
@@ -115,13 +116,13 @@ pub const Offline = struct {
 };
 
 /// A decision prefix's images (`decision_score`): encoder inputs and cache keys in prefix order, the prefix's M-RoPE
-/// table (`[3 × prefix.len]`, axis-major) and decode delta, and the nonzero hash a kept prefix is matched on.
+/// table (`[3 × prefix.len]`, axis-major) and decode delta, and the media spans keying the prefix in `HotPrefixCache`.
 pub const DecisionVision = struct {
     items: []const requests.VisionItem,
     item_keys: []const u64,
     mrope_pos: []const i32,
     mrope_delta: i32,
-    media_hash: u64,
+    media: []const MediaSpan,
 };
 
 /// What discovery reads of a served pack: the stub parse's shell and caps.

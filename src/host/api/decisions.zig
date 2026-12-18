@@ -1,14 +1,13 @@
-//! The decision contracts a chat model answers on its own trunk (`mlx.Facts.decisions`): Jev-Style `POST /predict`,
-//! OpenAI's `POST /v1/decisions` (`questions` an array) and SystemOne's (`questions` an object; `/v1/systemone` too).
-//! Every question is a coded choice after one shared state header, its answer a softmax over its options' code
-//! logits, each code's bare and space-prefixed tokens combined (`logaddexp`). A request's images (`images`, OpenAI
-//! `input_image` parts) sit between the header and the state.
+//! The decision contracts a chat model answers on its own trunk (`mlx.Facts.decisions`): OpenAI's `POST /v1/decisions`
+//! (`questions` an array) and SystemOne's (`questions` an object; `/v1/systemone` too). Every question is a coded
+//! choice after one shared state header, its answer a softmax over its options' code logits, each code's bare and
+//! space-prefixed tokens combined (`logaddexp`). A request's images (`images`, OpenAI `input_image` parts) sit between
+//! the header and the state.
 
 const std = @import("std");
 const djson = @import("../../sdk/decision/json.zig");
 
-pub const Route = enum { predict, decisions };
-pub const Schema = enum { predict, openai, systemone };
+pub const Schema = enum { openai, systemone };
 pub const QType = enum { predicate, choice, score };
 
 /// Option codes: the letters `A`..`Z`, then the two-letter codes the tokenizer spells in one token (`Labels`).
@@ -126,18 +125,17 @@ const Parser = struct {
 
 const Error = error{ Refused, OutOfMemory };
 
-/// The body of a decision request on `route`, every refusal named: 422 on `/predict` (its clients' contract), 400 on
-/// `/v1/decisions`.
-pub fn parse(gpa: std.mem.Allocator, body: []const u8, route: Route) error{OutOfMemory}!Parsed {
-    const status: u16 = if (route == .predict) 422 else 400;
+/// The body of a decision request on `/v1/decisions` or `/v1/systemone`, every refusal a 400 naming the field.
+pub fn parse(gpa: std.mem.Allocator, body: []const u8) error{OutOfMemory}!Parsed {
+    const status: u16 = 400;
     djson.checkJsonDepth(body) catch return .{ .bad = .of(status, "{s}", .{djson.errorMessage(error.NestingTooDeep).?}) };
     var json = djson.parseRequestJson(gpa, body) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .bad = .of(status, "the request body is not valid JSON", .{}) },
     };
-    var req: Request = .{ .json = json, .arena = .init(gpa), .schema = .predict, .state = "", .questions = &.{} };
+    var req: Request = .{ .json = json, .arena = .init(gpa), .schema = .openai, .state = "", .questions = &.{} };
     var p: Parser = .{ .a = req.arena.allocator(), .status = status };
-    fill(&p, &req, route) catch |e| {
+    fill(&p, &req) catch |e| {
         req.arena.deinit();
         json.deinit();
         return switch (e) {
@@ -149,7 +147,7 @@ pub fn parse(gpa: std.mem.Allocator, body: []const u8, route: Route) error{OutOf
     return .{ .ok = req };
 }
 
-fn fill(p: *Parser, req: *Request, route: Route) Error!void {
+fn fill(p: *Parser, req: *Request) Error!void {
     if (req.json.value != .object) return p.fail("the request body must be a JSON object", .{});
     const obj = req.json.value.object;
     if (field(obj, "temperature")) |v| {
@@ -169,16 +167,11 @@ fn fill(p: *Parser, req: *Request, route: Route) Error!void {
             try p.addImage(x.string, "images[{d}]", .{k});
         }
     }
-    switch (route) {
-        .predict => try fillPredict(p, req, obj),
-        .decisions => {
-            const qs = field(obj, "questions") orelse return p.fail("'questions' is required", .{});
-            switch (qs) {
-                .array => |arr| try fillOpenAi(p, req, obj, arr.items),
-                .object => |m| try fillSystemOne(p, req, obj, m),
-                else => return p.fail("'questions' must be an array (OpenAI) or an object of questions by id (SystemOne)", .{}),
-            }
-        },
+    const qs = field(obj, "questions") orelse return p.fail("'questions' is required", .{});
+    switch (qs) {
+        .array => |arr| try fillOpenAi(p, req, obj, arr.items),
+        .object => |m| try fillSystemOne(p, req, obj, m),
+        else => return p.fail("'questions' must be an array (OpenAI) or an object of questions by id (SystemOne)", .{}),
     }
 }
 
@@ -195,30 +188,6 @@ fn number(v: std.json.Value) ?f64 {
         .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
         else => null,
     };
-}
-
-fn fillPredict(p: *Parser, req: *Request, obj: std.json.ObjectMap) Error!void {
-    req.schema = .predict;
-    const state = field(obj, "state") orelse return p.fail("'state' is required", .{});
-    if (state != .string) return p.fail("'state' must be a string", .{});
-    const question = field(obj, "question") orelse return p.fail("'question' is required", .{});
-    if (question != .string) return p.fail("'question' must be a string", .{});
-    const ov = field(obj, "options") orelse return p.fail("'options' is required", .{});
-    if (ov != .array) return p.fail("'options' must be an array of strings", .{});
-    const items = ov.array.items;
-    if (items.len < 2 or items.len > MAX_OPTIONS) return p.fail("'options' must have 2 to {d} entries, got {d}", .{ MAX_OPTIONS, items.len });
-    const options = try p.a.alloc([]const u8, items.len);
-    const values = try p.a.alloc(Value, items.len);
-    for (items, options, values, 0..) |item, *o, *v, i| {
-        if (item != .string) return p.fail("options[{d}] must be a string", .{i});
-        for (options[0..i], 0..) |prev, j| if (std.mem.eql(u8, prev, item.string)) return p.fail("options[{d}] repeats options[{d}]", .{ i, j });
-        o.* = item.string;
-        v.* = .{ .text = item.string };
-    }
-    const qs = try p.a.alloc(Question, 1);
-    qs[0] = .{ .qtype = .choice, .instructions = question.string, .options = options, .values = values };
-    req.state = state.string;
-    req.questions = qs;
 }
 
 fn fillOpenAi(p: *Parser, req: *Request, obj: std.json.ObjectMap, items: []const std.json.Value) Error!void {
@@ -449,8 +418,7 @@ fn systemOneQuestion(p: *Parser, id: []const u8, v: std.json.Value, i: usize) Er
     const o = v.object;
     const tv = field(o, "type") orelse return p.fail("question #{d}: \"type\" is required", .{i});
     const t = if (tv == .string) tv.string else "";
-    const kind: QType = if (std.mem.eql(u8, t, "noul")) .predicate else if (std.mem.eql(u8, t, "choice")) .choice else if (std.mem.eql(u8, t, "score")) .score else
-        return p.fail("question #{d}: \"type\" must be one of: noul, choice, score", .{i});
+    const kind: QType = if (std.mem.eql(u8, t, "noul")) .predicate else if (std.mem.eql(u8, t, "choice")) .choice else if (std.mem.eql(u8, t, "score")) .score else return p.fail("question #{d}: \"type\" must be one of: noul, choice, score", .{i});
     const iv = field(o, "instructions") orelse std.json.Value{ .string = "" };
     const instructions = switch (iv) {
         .string => |s| s,
@@ -675,21 +643,6 @@ pub fn formatResponse(a: std.mem.Allocator, req: *const Request, probs: []const 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     switch (req.schema) {
-        .predict => {
-            const q = &req.questions[0];
-            const pr = probs[0];
-            const best = argmax(pr);
-            try out.appendSlice(a, "{\"prediction\":");
-            try djson.wireString(a, &out, q.options[best]);
-            try out.print(a, ",\"prediction_index\":{d},\"confidence\":", .{best});
-            try djson.pyFloat(a, &out, pr[best]);
-            try out.appendSlice(a, ",\"probabilities\":[");
-            for (pr, 0..) |x, i| {
-                if (i > 0) try out.append(a, ',');
-                try djson.pyFloat(a, &out, x);
-            }
-            try out.appendSlice(a, "]}");
-        },
         .openai => {
             try out.print(a, "{{\"id\":\"{s}\",\"object\":\"decision\",\"model\":", .{id});
             try djson.wireString(a, &out, model);
@@ -804,8 +757,8 @@ fn value(a: std.mem.Allocator, out: *std.ArrayList(u8), v: Value) !void {
 
 const testing = std.testing;
 
-fn expectRefused(route: Route, body: []const u8, status: u16, msg: []const u8) !void {
-    var r = try parse(testing.allocator, body, route);
+fn expectRefused(body: []const u8, status: u16, msg: []const u8) !void {
+    var r = try parse(testing.allocator, body);
     switch (r) {
         .ok => |*req| {
             req.deinit();
@@ -818,33 +771,34 @@ fn expectRefused(route: Route, body: []const u8, status: u16, msg: []const u8) !
     }
 }
 
-test "decisions /predict: options are 2 to 255 unique strings, every refusal a 422 naming the field" {
-    const r = try parse(testing.allocator, "{\"state\":\"Task: t\",\"question\":\"Relevant?\",\"options\":[\"yes\",\"no\"],\"model\":\"m\"}", .predict);
-    var req = r.ok;
-    defer req.deinit();
-    try testing.expectEqual(Schema.predict, req.schema);
-    try testing.expectEqualStrings("Task: t", req.state);
-    try testing.expectEqual(@as(usize, 2), req.questions[0].options.len);
-    try testing.expectEqual(@as(usize, 1), req.weight());
-
-    try expectRefused(.predict, "{\"state\":\"s\",\"question\":\"q\",\"options\":[\"a\"]}", 422, "'options' must have 2 to 255 entries, got 1");
-    try expectRefused(.predict, "{\"state\":\"s\",\"question\":\"q\",\"options\":[\"a\",\"b\",\"a\"]}", 422, "options[2] repeats options[0]");
-    try expectRefused(.predict, "{\"question\":\"q\",\"options\":[\"a\",\"b\"]}", 422, "'state' is required");
-    try expectRefused(.predict, "{\"state\":\"s\",\"question\":\"q\",\"options\":[\"a\",\"b\"],\"temperature\":0}", 422, "'temperature' must be a number above 0");
-    try expectRefused(.predict, "{nope", 422, "the request body is not valid JSON");
-    // 255 options are taken; one more is refused.
+test "decisions options boundary: 2 to 255 choices accepted, 256 and bad envelopes refused with 400" {
+    try expectRefused("{nope", 400, "the request body is not valid JSON");
+    try expectRefused("{\"input\":\"s\",\"questions\":[{\"type\":\"predicate\"}],\"temperature\":0}", 400, "'temperature' must be a number above 0");
+    try expectRefused("{\"input\":\"s\",\"questions\":[{\"type\":\"choice\",\"choices\":[{\"value\":\"a\"}]}]}", 400, "questions[0].choices must have 2 to 255 entries");
+    // 255 options are taken; one more is refused on both OpenAI and SystemOne schemas.
     for ([_]usize{ 255, 256 }) |n| {
-        var many: std.ArrayList(u8) = .empty;
-        defer many.deinit(testing.allocator);
-        try many.appendSlice(testing.allocator, "{\"state\":\"s\",\"question\":\"q\",\"options\":[");
-        for (0..n) |i| try many.print(testing.allocator, "{s}\"o{d}\"", .{ if (i > 0) "," else "", i });
-        try many.appendSlice(testing.allocator, "]}");
+        var oa: std.ArrayList(u8) = .empty;
+        defer oa.deinit(testing.allocator);
+        try oa.appendSlice(testing.allocator, "{\"input\":\"s\",\"questions\":[{\"type\":\"choice\",\"choices\":[");
+        for (0..n) |i| try oa.print(testing.allocator, "{s}{{\"value\":\"o{d}\"}}", .{ if (i > 0) "," else "", i });
+        try oa.appendSlice(testing.allocator, "]}]}");
+
+        var s1: std.ArrayList(u8) = .empty;
+        defer s1.deinit(testing.allocator);
+        try s1.appendSlice(testing.allocator, "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"choice\",\"criteria\":[");
+        for (0..n) |i| try s1.print(testing.allocator, "{s}\"o{d}\"", .{ if (i > 0) "," else "", i });
+        try s1.appendSlice(testing.allocator, "]}}}");
+
         if (n == 256) {
-            try expectRefused(.predict, many.items, 422, "'options' must have 2 to 255 entries, got 256");
+            try expectRefused(oa.items, 400, "questions[0].choices must have 2 to 255 entries");
+            try expectRefused(s1.items, 400, "question #0: choice \"criteria\" must hold 2 to 255 labels");
         } else {
-            var ok = (try parse(testing.allocator, many.items, .predict)).ok;
-            defer ok.deinit();
-            try testing.expectEqual(@as(usize, 255), ok.maxOptions());
+            var ok_oa = (try parse(testing.allocator, oa.items)).ok;
+            defer ok_oa.deinit();
+            try testing.expectEqual(@as(usize, 255), ok_oa.maxOptions());
+            var ok_s1 = (try parse(testing.allocator, s1.items)).ok;
+            defer ok_s1.deinit();
+            try testing.expectEqual(@as(usize, 255), ok_s1.maxOptions());
         }
     }
 }
@@ -857,7 +811,7 @@ test "decisions OpenAI: predicate, choice (boolean values kept) and score questi
         \\  {"type":"score","instructions":"How bad?","levels":[{"label":"low"},{"label":"high","description":"blocked"}]}],
         \\ "permutation_average":true,"temperature":2}
     ;
-    const r = try parse(testing.allocator, body, .decisions);
+    const r = try parse(testing.allocator, body);
     var req = r.ok;
     defer req.deinit();
     try testing.expectEqual(Schema.openai, req.schema);
@@ -870,11 +824,11 @@ test "decisions OpenAI: predicate, choice (boolean values kept) and score questi
     try testing.expectEqualStrings("high: blocked", req.questions[2].options[1]);
     try testing.expect(req.questions[2].name == null);
 
-    try expectRefused(.decisions, "{\"input\":\"s\",\"questions\":[]}", 400, "'questions' must have 1 to 1024 entries, got 0");
-    try expectRefused(.decisions, "{\"input\":\"s\",\"questions\":[{\"type\":\"choice\",\"choices\":[{\"value\":true},{\"value\":\"true\"}]}]}", 400, "questions[0].choices[1].value repeats choices[0] as text");
-    try expectRefused(.decisions, "{\"input\":\"s\",\"questions\":[{\"type\":\"score\",\"levels\":[{\"label\":\"a\"}]}]}", 400, "questions[0].levels must have 2 to 10 entries");
-    try expectRefused(.decisions, "{\"input\":\"s\",\"questions\":[{\"type\":\"rank\"}]}", 400, "questions[0].type must be predicate, choice or score");
-    try expectRefused(.decisions, "{\"input\":\"s\",\"questions\":7}", 400, "'questions' must be an array (OpenAI) or an object of questions by id (SystemOne)");
+    try expectRefused("{\"input\":\"s\",\"questions\":[]}", 400, "'questions' must have 1 to 1024 entries, got 0");
+    try expectRefused("{\"input\":\"s\",\"questions\":[{\"type\":\"choice\",\"choices\":[{\"value\":true},{\"value\":\"true\"}]}]}", 400, "questions[0].choices[1].value repeats choices[0] as text");
+    try expectRefused("{\"input\":\"s\",\"questions\":[{\"type\":\"score\",\"levels\":[{\"label\":\"a\"}]}]}", 400, "questions[0].levels must have 2 to 10 entries");
+    try expectRefused("{\"input\":\"s\",\"questions\":[{\"type\":\"rank\"}]}", 400, "questions[0].type must be predicate, choice or score");
+    try expectRefused("{\"input\":\"s\",\"questions\":7}", 400, "'questions' must be an array (OpenAI) or an object of questions by id (SystemOne)");
 }
 
 test "decisions OpenAI: an input array is a transcript of messages, JSON parts and tool calls" {
@@ -885,14 +839,14 @@ test "decisions OpenAI: an input array is a transcript of messages, JSON parts a
         \\ {"type":"function_call_output","call_id":"c1","output":"paid"}],
         \\ "questions":[{"type":"predicate"}]}
     ;
-    const r = try parse(testing.allocator, body, .decisions);
+    const r = try parse(testing.allocator, body);
     var req = r.ok;
     defer req.deinit();
     try testing.expectEqualStrings(
         "developer: Be strict.\nuser: Order:\n{\"charges\": [49, 49]}\nfunction call c1: orders.lookup({\"id\":7})\nfunction call c1 output: paid",
         req.state,
     );
-    try expectRefused(.decisions, "{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"x\"}],\"questions\":[{\"type\":\"predicate\"}]}", 400, "input[0].call_id names no earlier call");
+    try expectRefused("{\"input\":[{\"type\":\"function_call_output\",\"call_id\":\"x\"}],\"questions\":[{\"type\":\"predicate\"}]}", 400, "input[0].call_id names no earlier call");
 }
 
 test "decisions OpenAI: input_image parts join the request's images after the top-level ones, each marked where it was" {
@@ -904,7 +858,7 @@ test "decisions OpenAI: input_image parts join the request's images after the to
         \\  {"type":"function_call_output","call_id":"c1","output":[{"type":"input_image","image_url":"data:image/jpeg;base64,Qg=="}]}],
         \\ "questions":[{"type":"predicate"}]}
     ;
-    const r = try parse(testing.allocator, body, .decisions);
+    const r = try parse(testing.allocator, body);
     var req = r.ok;
     defer req.deinit();
     try testing.expectEqual(@as(usize, 3), req.images.len);
@@ -914,9 +868,9 @@ test "decisions OpenAI: input_image parts join the request's images after the to
     try testing.expectEqualStrings("user: Board:\n[image 2]\nfunction call c1: shot()\nfunction call c1 output: [image 3]", req.state);
 
     const remote = "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"https://x/y.png\"}]}],\"questions\":[{\"type\":\"predicate\"}]}";
-    try expectRefused(.decisions, remote, 400, "input[].content #0: part 0's image_url is a remote URL, which is not fetched: send base64 or a data:image/...;base64, URL");
-    try expectRefused(.decisions, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\"}]}],\"questions\":[{\"type\":\"predicate\"}]}", 400, "input[].content #0: part 0's image_url must be a data URL");
-    try expectRefused(.decisions, "{\"input\":\"s\",\"questions\":[{\"type\":\"predicate\",\"instructions\":[{\"type\":\"input_image\",\"image_url\":\"data:,\"}]}]}", 400, "questions[].instructions #0: part 0 is an image; send images in 'input' or 'images'");
+    try expectRefused(remote, 400, "input[].content #0: part 0's image_url is a remote URL, which is not fetched: send base64 or a data:image/...;base64, URL");
+    try expectRefused("{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\"}]}],\"questions\":[{\"type\":\"predicate\"}]}", 400, "input[].content #0: part 0's image_url must be a data URL");
+    try expectRefused("{\"input\":\"s\",\"questions\":[{\"type\":\"predicate\",\"instructions\":[{\"type\":\"input_image\",\"image_url\":\"data:,\"}]}]}", 400, "questions[].instructions #0: part 0 is an image; send images in 'input' or 'images'");
 
     // 16 top-level images fill the request; one more inline is refused.
     var many: std.ArrayList(u8) = .empty;
@@ -924,19 +878,18 @@ test "decisions OpenAI: input_image parts join the request's images after the to
     try many.appendSlice(testing.allocator, "{\"images\":[");
     for (0..MAX_IMAGES) |i| try many.appendSlice(testing.allocator, if (i > 0) ",\"AAAA\"" else "\"AAAA\"");
     try many.appendSlice(testing.allocator, "],\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,QQ==\"}]}],\"questions\":[{\"type\":\"predicate\"}]}");
-    try expectRefused(.decisions, many.items, 400, "a request takes at most 16 images");
+    try expectRefused(many.items, 400, "a request takes at most 16 images");
 }
 
 test "decisions images: every schema takes top-level base64 or data URLs; remote URLs and other values are refused" {
-    const bodies = [_]struct { route: Route, schema: Schema, body: []const u8, status: u16 }{
-        .{ .route = .predict, .schema = .predict, .body = "{\"state\":\"s\",\"question\":\"q\",\"options\":[\"a\",\"b\"],\"images\":[\"AAAA\",\"data:image/png;base64,QQ==\"]", .status = 422 },
-        .{ .route = .decisions, .schema = .openai, .body = "{\"input\":\"s\",\"questions\":[{\"type\":\"predicate\"}],\"images\":[\"AAAA\",\"data:image/png;base64,QQ==\"]", .status = 400 },
-        .{ .route = .decisions, .schema = .systemone, .body = "{\"state\":\"s\",\"questions\":{\"a\":{\"type\":\"noul\"}},\"images\":[\"AAAA\",\"data:image/png;base64,QQ==\"]", .status = 400 },
+    const bodies = [_]struct { schema: Schema, body: []const u8 }{
+        .{ .schema = .openai, .body = "{\"input\":\"s\",\"questions\":[{\"type\":\"predicate\"}],\"images\":[\"AAAA\",\"data:image/png;base64,QQ==\"]" },
+        .{ .schema = .systemone, .body = "{\"state\":\"s\",\"questions\":{\"a\":{\"type\":\"noul\"}},\"images\":[\"AAAA\",\"data:image/png;base64,QQ==\"]" },
     };
     var buf: [256]u8 = undefined;
     for (bodies) |c| {
         const ok = try std.fmt.bufPrint(&buf, "{s}}}", .{c.body});
-        const r = try parse(testing.allocator, ok, c.route);
+        const r = try parse(testing.allocator, ok);
         var req = r.ok;
         defer req.deinit();
         try testing.expectEqual(c.schema, req.schema);
@@ -953,7 +906,7 @@ test "decisions images: every schema takes top-level base64 or data URLs; remote
             .{ .images = "\"AAAA\"", .msg = "'images' must be an array of base64 strings or data URLs" },
         }) |bad| {
             const body = try std.fmt.bufPrint(&buf, "{s},\"images\":{s}}}", .{ head, bad.images });
-            try expectRefused(c.route, body, c.status, bad.msg);
+            try expectRefused(body, 400, bad.msg);
         }
     }
 }
@@ -966,7 +919,7 @@ test "decisions SystemOne: a JSON state is serialized as Python does; noul, choi
         \\  "team":{"type":"choice","instructions":"Team?","criteria":["billing","sales"]},
         \\  "mood":{"type":"score","instructions":"How?","criteria":["calm","angry","rage"]}}}
     ;
-    const r = try parse(testing.allocator, body, .decisions);
+    const r = try parse(testing.allocator, body);
     var req = r.ok;
     defer req.deinit();
     try testing.expectEqual(Schema.systemone, req.schema);
@@ -978,8 +931,8 @@ test "decisions SystemOne: a JSON state is serialized as Python does; noul, choi
     try testing.expectEqualStrings("none", req.questions[1].values[1].text);
     try testing.expectEqualStrings("sales", req.questions[2].options[1]);
     try testing.expectEqual(QType.score, req.questions[3].qtype);
-    try expectRefused(.decisions, "{\"state\":\"s\",\"questions\":{\"a\":{\"type\":\"number\"}}}", 400, "question #0: \"type\" must be one of: noul, choice, score");
-    try expectRefused(.decisions, "{\"state\":\"s\",\"questions\":{\"a\":{\"type\":\"choice\",\"criteria\":[\"x\",\"x\"]}}}", 400, "question #0: choice labels must be unique");
+    try expectRefused("{\"state\":\"s\",\"questions\":{\"a\":{\"type\":\"number\"}}}", 400, "question #0: \"type\" must be one of: noul, choice, score");
+    try expectRefused("{\"state\":\"s\",\"questions\":{\"a\":{\"type\":\"choice\",\"criteria\":[\"x\",\"x\"]}}}", 400, "question #0: choice labels must be unique");
 }
 
 test "decisions SystemOne: an empty or null state, and instructions as an object or array serialized as Python does" {
@@ -988,7 +941,7 @@ test "decisions SystemOne: an empty or null state, and instructions as an object
         \\{"state":"","questions":{"q":{"type":"choice","instructions":{"ask":"Which?","lang":"en"},"criteria":["a","b"]},
         \\ "r":{"type":"noul","instructions":["one",2]}}}
     ;
-    var req = (try parse(a, body, .decisions)).ok;
+    var req = (try parse(a, body)).ok;
     defer req.deinit();
     try testing.expectEqualStrings("", req.state);
     try testing.expectEqualStrings("{\"ask\": \"Which?\", \"lang\": \"en\"}", req.questions[0].instructions);
@@ -997,11 +950,11 @@ test "decisions SystemOne: an empty or null state, and instructions as an object
     defer a.free(pre);
     try testing.expectEqualStrings(HEADER, pre);
 
-    var nul = (try parse(a, "{\"state\":null,\"questions\":{\"q\":{\"type\":\"noul\"}}}", .decisions)).ok;
+    var nul = (try parse(a, "{\"state\":null,\"questions\":{\"q\":{\"type\":\"noul\"}}}")).ok;
     defer nul.deinit();
     try testing.expectEqualStrings("", nul.state);
-    try expectRefused(.decisions, "{\"questions\":{\"q\":{\"type\":\"noul\"}}}", 400, "'state' is required");
-    try expectRefused(.decisions, "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":7}}}", 400, "question #0: \"instructions\" must be a string, an object or an array");
+    try expectRefused("{\"questions\":{\"q\":{\"type\":\"noul\"}}}", 400, "'state' is required");
+    try expectRefused("{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":7}}}", 400, "question #0: \"instructions\" must be a string, an object or an array");
 }
 
 test "decisions SystemOne: 151 and 255 options ask for the option code and answer probabilities that sum to 1" {
@@ -1015,7 +968,7 @@ test "decisions SystemOne: 151 and 255 options ask for the option code and answe
         try body.appendSlice(a, "}}");
     }
     try body.appendSlice(a, "}}");
-    var req = (try parse(a, body.items, .decisions)).ok;
+    var req = (try parse(a, body.items)).ok;
     defer req.deinit();
     try testing.expectEqual(@as(usize, 151), req.questions[0].options.len);
     try testing.expectEqualStrings("o150: option 150", req.questions[0].options[150]);
@@ -1213,21 +1166,14 @@ test "decisions commonPrefix: the shared leading tokens, each prompt keeping its
     try testing.expectEqual(@as(usize, 0), commonPrefix(&.{ &a, &c }));
 }
 
-test "decisions response: /predict, OpenAI and SystemOne bodies" {
+test "decisions response: OpenAI and SystemOne bodies" {
     const a = testing.allocator;
-    {
-        var r = try parse(a, "{\"state\":\"s\",\"question\":\"q\",\"options\":[\"yes\",\"no\"]}", .predict);
-        defer r.ok.deinit();
-        const body = try formatResponse(a, &r.ok, &.{&.{ 0.25, 0.75 }}, "m", "", .{ .input_tokens = 0, .cached_tokens = 0 });
-        defer a.free(body);
-        try testing.expectEqualStrings("{\"prediction\":\"no\",\"prediction_index\":1,\"confidence\":0.75,\"probabilities\":[0.25,0.75]}", body);
-    }
     {
         var r = try parse(a,
             \\{"input":"s","questions":[{"type":"predicate","name":"p"},
             \\ {"type":"choice","name":"c","choices":[{"value":"x"},{"value":false}]},
             \\ {"type":"score","name":"s","levels":[{"label":"lo"},{"label":"hi"}]}]}
-        , .decisions);
+        );
         defer r.ok.deinit();
         const body = try formatResponse(a, &r.ok, &.{ &.{ 0.9, 0.1 }, &.{ 0.3, 0.7 }, &.{ 0.25, 0.75 } }, "m", "dec_1", .{ .input_tokens = 40, .cached_tokens = 30 });
         defer a.free(body);
@@ -1241,7 +1187,7 @@ test "decisions response: /predict, OpenAI and SystemOne bodies" {
         var r = try parse(a,
             \\{"state":"s","questions":{"stuck":{"type":"noul"},"team":{"type":"choice","criteria":["billing","sales"]},
             \\ "mood":{"type":"score","criteria":["calm","angry","rage"]}}}
-        , .decisions);
+        );
         defer r.ok.deinit();
         const body = try formatResponse(a, &r.ok, &.{ &.{ 0.8, 0.2 }, &.{ 0.7, 0.3 }, &.{ 0.0, 0.5, 0.5 } }, "m", "", .{ .input_tokens = 12, .cached_tokens = 0 });
         defer a.free(body);
@@ -1259,11 +1205,10 @@ test "decisions SystemOne: structured object and array criteria values serialize
         \\{"state":"fen","questions":{
         \\ "move":{"type":"choice","instructions":"pick","criteria":{"c8e8":{"uci":"c8e8","san":"Re8"},"a1a2":["rook","quiet"]}},
         \\ "rank":{"type":"score","instructions":"rate","criteria":[{"tier":1},{"tier":2}]}}}
-    , .decisions);
+    );
     defer r.ok.deinit();
     try testing.expectEqualStrings("c8e8: {\"uci\": \"c8e8\", \"san\": \"Re8\"}", r.ok.questions[0].options[0]);
     try testing.expectEqualStrings("a1a2: [\"rook\", \"quiet\"]", r.ok.questions[0].options[1]);
     try testing.expectEqualStrings("{\"tier\": 1}", r.ok.questions[1].options[0]);
     try testing.expectEqualStrings("{\"tier\": 2}", r.ok.questions[1].options[1]);
 }
-

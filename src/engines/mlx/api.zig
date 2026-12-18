@@ -9,6 +9,7 @@ const host = @import("../../host/engines/mlx.zig");
 const params = @import("../../host/gpu_thread/params.zig");
 const requests = @import("../../host/gpu_thread/requests.zig");
 const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
+const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
 const LoadedModel = @import("../../host/registry/registry.zig").LoadedModel;
 const scheduler = @import("scheduler.zig");
 const verdict = @import("batching/verdict.zig");
@@ -97,7 +98,7 @@ fn clusterProbe(io: std.Io, args: []const []const u8) ?[]const u8 {
 }
 
 fn clusterConnect(io: std.Io, gpa: std.mem.Allocator, coordinator: []const u8, device: []const u8, mode: u8, model: []const u8, split: ?u32, size: u32, join_timeout_s: ?u32) ?[]const u8 {
-    distributed.connect(local(io), gpa, .{ .rank = 0, .size = size, .coordinator = coordinator, .device = device }, @enumFromInt(mode), model, split, join_timeout_s) catch |e| return @errorName(e);
+    distributed.connect(local(io), gpa, .{ .rank = 0, .size = size, .coordinator = coordinator, .device = device }, @fromBackingInt(@intCast(mode)), model, split, join_timeout_s) catch |e| return @errorName(e);
     return null;
 }
 
@@ -161,15 +162,15 @@ fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []cons
     };
     var pos: ?[]const i32 = null;
     var delta: i32 = 0;
-    var hash: u64 = 0;
+    var media: []const MediaSpan = &.{};
     if (vision) |v| {
         // The prefix's images are encoded here, on the inference thread, right before its pass.
         emb = @import("media_encode.zig").encodeVisionItemsSync(lm.allocator, lm, v.items, v.item_keys) catch |e| return @errorName(e);
         pos = v.mrope_pos;
         delta = v.mrope_delta;
-        hash = v.media_hash;
+        media = v.media;
     }
-    cached.* = @import("modules/call.zig").call("qwen4_decision_score", .{ t, prefix, suffixes, cand_ids, out, emb, pos, delta, hash }) catch |e| return @errorName(e);
+    cached.* = @import("modules/call.zig").call("qwen4_decision_score", .{ t, lm.prefix_cache, lm.ssm_checkpoint_stride, prefix, suffixes, cand_ids, out, emb, pos, delta, media }) catch |e| return @errorName(e);
     return null;
 }
 

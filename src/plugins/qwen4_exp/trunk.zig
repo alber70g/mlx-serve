@@ -118,8 +118,6 @@ pub const Trunk = struct {
     mtp_oqe_affine_trunk: bool = false,
     /// The outside quant plugin claiming the pack: the linears and routed banks it runs (null: none claims it).
     outside: ?*Outside = null,
-    /// Decision passes' prefix snapshots (`decision.zig`).
-    decision_cache: @import("decision.zig").DecisionPrefixCache = .{},
 
     pub var qwen4_trace: ?*mtp.Qwen4Trace = null;
     pub var qsa_engaged_logged: bool = false;
@@ -391,7 +389,6 @@ pub const Trunk = struct {
     }
 
     pub fn deinit(self: *Trunk) void {
-        self.decision_cache.deinit(self);
         self.w8a8.deinit(self.allocator);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
