@@ -56,6 +56,9 @@ pub const Request = struct {
     temperature: f64 = 1.0,
     /// Each question is also asked with its options reversed, and the two answers averaged.
     permutation_average: bool = false,
+    /// Experimental: the trunk's decision loop for this request (the engine reads the spec); null takes the server's.
+    /// A view into `json`.
+    loop_mode: ?[]const u8 = null,
 
     pub fn deinit(self: *Request) void {
         self.arena.deinit();
@@ -160,6 +163,10 @@ fn fill(p: *Parser, req: *Request, route: Route) Error!void {
     if (field(obj, "permutation_average")) |v| {
         if (v != .bool) return p.fail("'permutation_average' must be a boolean", .{});
         req.permutation_average = v.bool;
+    }
+    if (field(obj, "loop_mode")) |v| {
+        if (v != .string) return p.fail("'loop_mode' must be a string", .{});
+        req.loop_mode = v.string;
     }
     // Read before `input`, so an `input_image` part's `[image N]` counts after these.
     if (field(obj, "images")) |v| {
@@ -1267,3 +1274,16 @@ test "decisions SystemOne: structured object and array criteria values serialize
     try testing.expectEqualStrings("{\"tier\": 2}", r.ok.questions[1].options[1]);
 }
 
+test "decisions loop_mode: a string is kept as sent for the engine to read, absent or null is the server's, else refused" {
+    const body = "{\"state\":\"s\",\"loop_mode\":\" moe_diverse:adaptive=1\",\"questions\":{\"q\":{\"type\":\"noul\"}}}";
+    var req = (try parse(testing.allocator, body, .decisions)).ok;
+    defer req.deinit();
+    try testing.expectEqualStrings(" moe_diverse:adaptive=1", req.loop_mode.?);
+    for ([_][]const u8{ "{\"state\":\"s\",\"questions\":{\"q\":{\"type\":\"noul\"}}}", "{\"state\":\"s\",\"loop_mode\":null,\"questions\":{\"q\":{\"type\":\"noul\"}}}" }) |b| {
+        var plain = (try parse(testing.allocator, b, .decisions)).ok;
+        defer plain.deinit();
+        try testing.expect(plain.loop_mode == null);
+    }
+    try expectRefused(.decisions, "{\"state\":\"s\",\"loop_mode\":2,\"questions\":{\"q\":{\"type\":\"noul\"}}}", 400, "'loop_mode' must be a string");
+    try expectRefused(.predict, "{\"state\":\"s\",\"loop_mode\":true,\"question\":\"q\",\"options\":[\"a\",\"b\"]}", 422, "'loop_mode' must be a string");
+}

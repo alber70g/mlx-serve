@@ -1345,98 +1345,106 @@ pub const KVCache = struct {
     }
 
     pub fn truncate(self: *KVCache, len: usize, s: mlx.mlx_stream) !void {
-        // A sliding ring cannot rewind past the rows it dropped: refuse before touching any entry.
-        for (self.entries) |*entry| {
-            if (entry.initialized and entry.base > 0 and len > 0 and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
-        }
+        // Every ring is checked before any entry moves.
+        for (self.entries) |*entry| try checkRewind(entry, len);
         self.step = len;
-        for (self.entries) |*entry| {
-            if (!entry.initialized) continue;
-            if (len >= entry.offset) continue;
+        for (0..self.entries.len) |layer| try self.truncateLayer(@intCast(layer), len, s);
+    }
 
-            // Free stale views (all 6: dense + 4 quant scale/bias views)
-            _ = mlx.mlx_array_free(entry.key_view);
-            _ = mlx.mlx_array_free(entry.value_view);
-            entry.key_view = mlx.mlx_array_new();
-            entry.value_view = mlx.mlx_array_new();
+    /// `truncate` for one layer's entry: `step` and every other layer stay as they are.
+    pub fn truncateLayer(self: *KVCache, layer: u32, len: usize, s: mlx.mlx_stream) !void {
+        const entry = &self.entries[layer];
+        try checkRewind(entry, len);
+        if (!entry.initialized) return;
+        if (len >= entry.offset) return;
+
+        // Free stale views (all 6: dense + 4 quant scale/bias views)
+        _ = mlx.mlx_array_free(entry.key_view);
+        _ = mlx.mlx_array_free(entry.value_view);
+        entry.key_view = mlx.mlx_array_new();
+        entry.value_view = mlx.mlx_array_new();
+        if (self.config.scheme != .off) {
+            _ = mlx.mlx_array_free(entry.key_scales_view);
+            _ = mlx.mlx_array_free(entry.key_biases_view);
+            _ = mlx.mlx_array_free(entry.value_scales_view);
+            _ = mlx.mlx_array_free(entry.value_biases_view);
+            entry.key_scales_view = mlx.mlx_array_new();
+            entry.key_biases_view = mlx.mlx_array_new();
+            entry.value_scales_view = mlx.mlx_array_new();
+            entry.value_biases_view = mlx.mlx_array_new();
+        }
+
+        if (len == 0) {
+            _ = mlx.mlx_array_free(entry.keys);
+            _ = mlx.mlx_array_free(entry.values);
+            entry.keys = mlx.mlx_array_new();
+            entry.values = mlx.mlx_array_new();
+            _ = mlx.mlx_array_free(entry.prefix_keys);
+            _ = mlx.mlx_array_free(entry.prefix_values);
+            _ = mlx.mlx_array_free(entry.prefix_key_view);
+            _ = mlx.mlx_array_free(entry.prefix_value_view);
+            entry.prefix_keys = mlx.mlx_array_new();
+            entry.prefix_values = mlx.mlx_array_new();
+            entry.prefix_key_view = mlx.mlx_array_new();
+            entry.prefix_value_view = mlx.mlx_array_new();
+            entry.prefix_len = 0;
+            entry.shared_view = false;
+            entry.shared_rows = 0;
             if (self.config.scheme != .off) {
-                _ = mlx.mlx_array_free(entry.key_scales_view);
-                _ = mlx.mlx_array_free(entry.key_biases_view);
-                _ = mlx.mlx_array_free(entry.value_scales_view);
-                _ = mlx.mlx_array_free(entry.value_biases_view);
-                entry.key_scales_view = mlx.mlx_array_new();
-                entry.key_biases_view = mlx.mlx_array_new();
-                entry.value_scales_view = mlx.mlx_array_new();
-                entry.value_biases_view = mlx.mlx_array_new();
+                _ = mlx.mlx_array_free(entry.keys_scales);
+                _ = mlx.mlx_array_free(entry.keys_biases);
+                _ = mlx.mlx_array_free(entry.values_scales);
+                _ = mlx.mlx_array_free(entry.values_biases);
+                entry.keys_scales = mlx.mlx_array_new();
+                entry.keys_biases = mlx.mlx_array_new();
+                entry.values_scales = mlx.mlx_array_new();
+                entry.values_biases = mlx.mlx_array_new();
             }
+            entry.initialized = false;
+            entry.offset = 0;
+            entry.base = 0;
+            return;
+        }
 
-            if (len == 0) {
+        if (entry.prefix_len > 0) {
+            if (len < entry.prefix_len) {
+                // Truncated inside the read-only prefix: drop tail, narrow prefix view (still zero-copy).
                 _ = mlx.mlx_array_free(entry.keys);
                 _ = mlx.mlx_array_free(entry.values);
                 entry.keys = mlx.mlx_array_new();
                 entry.values = mlx.mlx_array_new();
-                _ = mlx.mlx_array_free(entry.prefix_keys);
-                _ = mlx.mlx_array_free(entry.prefix_values);
                 _ = mlx.mlx_array_free(entry.prefix_key_view);
                 _ = mlx.mlx_array_free(entry.prefix_value_view);
-                entry.prefix_keys = mlx.mlx_array_new();
-                entry.prefix_values = mlx.mlx_array_new();
                 entry.prefix_key_view = mlx.mlx_array_new();
                 entry.prefix_value_view = mlx.mlx_array_new();
-                entry.prefix_len = 0;
+                entry.prefix_len = len;
+                entry.offset = len;
                 entry.shared_view = false;
                 entry.shared_rows = 0;
-                if (self.config.scheme != .off) {
-                    _ = mlx.mlx_array_free(entry.keys_scales);
-                    _ = mlx.mlx_array_free(entry.keys_biases);
-                    _ = mlx.mlx_array_free(entry.values_scales);
-                    _ = mlx.mlx_array_free(entry.values_biases);
-                    entry.keys_scales = mlx.mlx_array_new();
-                    entry.keys_biases = mlx.mlx_array_new();
-                    entry.values_scales = mlx.mlx_array_new();
-                    entry.values_biases = mlx.mlx_array_new();
+                const plen_c: c_int = @intCast(len);
+                try buildSliceView(s, &entry.prefix_key_view, entry.prefix_keys, plen_c, 0);
+                try buildSliceView(s, &entry.prefix_value_view, entry.prefix_values, plen_c, 0);
+            } else {
+                // Stayed inside the private tail: O(1) offset rewind, prefix untouched.
+                entry.offset = len;
+                if (len > entry.prefix_len) {
+                    const tlen_c: c_int = @intCast(len - entry.prefix_len);
+                    try buildSliceView(s, &entry.key_view, entry.keys, tlen_c, 0);
+                    try buildSliceView(s, &entry.value_view, entry.values, tlen_c, 0);
                 }
-                entry.initialized = false;
-                entry.offset = 0;
-                entry.base = 0;
-                continue;
             }
-
-            if (entry.prefix_len > 0) {
-                if (len < entry.prefix_len) {
-                    // Truncated inside the read-only prefix: drop tail, narrow prefix view (still zero-copy).
-                    _ = mlx.mlx_array_free(entry.keys);
-                    _ = mlx.mlx_array_free(entry.values);
-                    entry.keys = mlx.mlx_array_new();
-                    entry.values = mlx.mlx_array_new();
-                    _ = mlx.mlx_array_free(entry.prefix_key_view);
-                    _ = mlx.mlx_array_free(entry.prefix_value_view);
-                    entry.prefix_key_view = mlx.mlx_array_new();
-                    entry.prefix_value_view = mlx.mlx_array_new();
-                    entry.prefix_len = len;
-                    entry.offset = len;
-                    entry.shared_view = false;
-                    entry.shared_rows = 0;
-                    const plen_c: c_int = @intCast(len);
-                    try buildSliceView(s, &entry.prefix_key_view, entry.prefix_keys, plen_c, 0);
-                    try buildSliceView(s, &entry.prefix_value_view, entry.prefix_values, plen_c, 0);
-                } else {
-                    // Stayed inside the private tail: O(1) offset rewind, prefix untouched.
-                    entry.offset = len;
-                    if (len > entry.prefix_len) {
-                        const tlen_c: c_int = @intCast(len - entry.prefix_len);
-                        try buildSliceView(s, &entry.key_view, entry.keys, tlen_c, 0);
-                        try buildSliceView(s, &entry.value_view, entry.values, tlen_c, 0);
-                    }
-                }
-                continue;
-            }
-
-            // Just update offset — the buffer still holds data but views will
-            // only expose [0:len]. No need to shrink the pre-allocated buffer.
-            entry.offset = len;
-            try self.rebuildViews(entry, s);
+            return;
         }
+
+        // Just update offset — the buffer still holds data but views will
+        // only expose [0:len]. No need to shrink the pre-allocated buffer.
+        entry.offset = len;
+        try self.rebuildViews(entry, s);
+    }
+
+    /// A sliding ring cannot rewind past the rows it dropped.
+    fn checkRewind(entry: *const KVCacheEntry, len: usize) !void {
+        if (entry.initialized and entry.base > 0 and len > 0 and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
     }
 
     /// Slice the entry's buffers to its live rows `[0, offset - base)` as the read views. `truncate` needs

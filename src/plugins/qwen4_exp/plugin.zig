@@ -696,6 +696,7 @@ test {
     _ = @import("trunk.zig");
     _ = @import("outside.zig");
     _ = @import("decision.zig");
+    _ = @import("decision_loop.zig");
     _ = trunk_load;
 }
 

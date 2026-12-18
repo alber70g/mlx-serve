@@ -277,10 +277,25 @@ pub fn runMany(ctxs: []const *anyopaque) void {
             np += 1;
         }
     }
-    if (np > 0) scorePooled(pooled[0..np]);
+    // A pooled pass runs one decision loop: requests that name different ones score apart.
+    var rest = pooled[0..np];
+    while (rest.len > 0) {
+        var same: usize = 1;
+        for (rest[1..], 1..) |job, i| if (eqlLoopMode(job.req.loop_mode, rest[0].req.loop_mode)) {
+            std.mem.swap(*Job, &rest[same], &rest[i]);
+            same += 1;
+        };
+        scorePooled(rest[0..same]);
+        rest = rest[same..];
+    }
     for (live[0..n]) |job| send(job);
     const ms = @as(f64, @floatFromInt(t0.untilNow(io, .boot).nanoseconds)) / 1e6;
     log.info("[decision] trunk: {d} request(s), {d} prompt(s) in {d:.1} ms\n", .{ n, prompts, ms });
+}
+
+fn eqlLoopMode(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
 }
 
 /// Single-question requests as one group: their whole prompts, from the prefix they share when two or more
@@ -321,7 +336,7 @@ fn score(jobs: []const *Job, prefix: []const u32, suffixes: []const []const u32,
     const k = cand.len;
     const out = a.alloc(f32, suffixes.len * k) catch return failAll(jobs, error.OutOfMemory);
     defer a.free(out);
-    const cached = mlx_engine.decisionScore(jobs[0].lm, prefix, suffixes, cand, out, vision) catch |e| return failAll(jobs, e);
+    const cached = mlx_engine.decisionScore(jobs[0].lm, prefix, suffixes, cand, out, vision, jobs[0].req.loop_mode) catch |e| return failAll(jobs, e);
     for (0..suffixes.len) |r| src.labels.maskUnspaced(m, out[r * k ..][0..k]);
     var row: usize = 0;
     for (jobs) |job| {
@@ -363,4 +378,12 @@ fn send(job: *Job) void {
     };
     defer a.free(body);
     gen.sendBytesJson(job.conn, a, body) catch |e| log.warn("[decision] response not sent: {s}\n", .{@errorName(e)});
+}
+
+test "decision pooling: requests share a pass only under the same loop mode, the server's (null) apart from a named one" {
+    try std.testing.expect(eqlLoopMode(null, null));
+    try std.testing.expect(eqlLoopMode("block_ode", "block_ode"));
+    try std.testing.expect(!eqlLoopMode(null, "off"));
+    try std.testing.expect(!eqlLoopMode("block_ode", null));
+    try std.testing.expect(!eqlLoopMode("block_ode", "block_ode:eta=0.4"));
 }

@@ -170,7 +170,7 @@ pub const api: host_mlx.Api = .{
         }
     }.call,
     .decision_score = struct {
-        fn call(_: *LoadedModel, _: []const u32, _: []const []const u32, _: []const u32, _: []f32, _: ?*const host_mlx.DecisionVision, _: *u64) host_mlx.Err {
+        fn call(_: *LoadedModel, _: []const u32, _: []const []const u32, _: []const u32, _: []f32, _: ?*const host_mlx.DecisionVision, _: ?[]const u8, _: *u64) host_mlx.Err {
             unreached();
         }
     }.call,

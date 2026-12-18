@@ -153,7 +153,7 @@ fn decisionTrunk(lm: *const LoadedModel) ?*@import("../../plugins/qwen4_exp/trun
     return if (t.dist_peer == null and t.dist_tp == null) t else null;
 }
 
-fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision: ?*const host.DecisionVision, cached: *u64) ?[]const u8 {
+fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision: ?*const host.DecisionVision, loop_mode: ?[]const u8, cached: *u64) ?[]const u8 {
     const t = decisionTrunk(lm) orelse return "Unsupported";
     var emb: mlx.mlx_array = .{ .ctx = null };
     defer if (emb.ctx != null) {
@@ -169,7 +169,7 @@ fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []cons
         delta = v.mrope_delta;
         hash = v.media_hash;
     }
-    cached.* = @import("modules/call.zig").call("qwen4_decision_score", .{ t, prefix, suffixes, cand_ids, out, emb, pos, delta, hash }) catch |e| return @errorName(e);
+    cached.* = @import("modules/call.zig").call("qwen4_decision_score", .{ t, prefix, suffixes, cand_ids, out, emb, pos, delta, hash, loop_mode }) catch |e| return @errorName(e);
     return null;
 }
 

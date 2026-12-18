@@ -54,7 +54,7 @@ const RouterGate = router_kernel.RouterGate;
 const moeRouterFusedEnabled = router_kernel.moeRouterFusedEnabled;
 const moeRouterTopK = router_kernel.moeRouterTopK;
 const routing = @import("../../../sdk/blocks/moe/routing.zig");
-const MoeRouting = routing.MoeRouting;
+const RoutingOut = routing.MoeRouting;
 const moeRoutingChain = routing.moeRoutingChain;
 const verify_kernels = @import("../../../sdk/blocks/moe/verify_kernels.zig");
 const moeBatchedRoutePack = verify_kernels.moeBatchedRoutePack;
@@ -314,6 +314,37 @@ pub fn moeExpertsRouted(self: *Trunk, x: mlx.mlx_array, layer: u32, logits: mlx.
 }
 
 pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {
+    return moeRouted(self, router_x, expert_x_in, mw, router_override, skip_shared, .normal);
+}
+
+/// One MoE call's routing: its experts `[B, S, K]` and their weights, cast and scaled as the expert matmuls read them.
+pub const MoeRouting = struct {
+    inds: mlx.mlx_array = .{ .ctx = null },
+    norm_scores: mlx.mlx_array = .{ .ctx = null },
+
+    pub fn deinit(self: *MoeRouting) void {
+        if (self.inds.ctx != null) _ = mlx.mlx_array_free(self.inds);
+        if (self.norm_scores.ctx != null) _ = mlx.mlx_array_free(self.norm_scores);
+        self.* = .{};
+    }
+};
+
+/// How a decision loop's MoE call routes (`decision_loop.zig`): as trained, recording its routing, on a recorded
+/// routing, or around the experts an earlier pass picked.
+pub const MoeRouteControl = union(enum) {
+    normal,
+    capture: *MoeRouting,
+    frozen: MoeRouting,
+    /// The earlier pass's experts `[B, S, K]`, kept out of this call's top-k.
+    diverse: mlx.mlx_array,
+};
+
+/// `moeMLP` under `control`; `skip_shared` leaves the shared expert out.
+pub fn moeMLPWithControl(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights, control: MoeRouteControl, skip_shared: bool) !mlx.mlx_array {
+    return moeRouted(self, x, x, mw, null, skip_shared, control);
+}
+
+fn moeRouted(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool, control: MoeRouteControl) !mlx.mlx_array {
     const cfg = &self.config;
     // DIAGNOSTIC (diag dispatch-probe=N): inject N extra small
     // elementwise kernels per MoE layer and read the slope. Multiplying by
@@ -355,18 +386,27 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
     const down_qp = self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
 
-    const router_logits = if (router_override) |given| blk: {
-        var owned = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&owned, given));
-        break :blk owned;
-    } else try self.moeRouterLogits(router_x, mw);
-    defer _ = mlx.mlx_array_free(router_logits);
+    // A frozen call reads its routing as recorded: no router, no fold, no second cast or scale.
+    const frozen: ?MoeRouting = if (control == .frozen) control.frozen else null;
+    var router_logits: mlx.mlx_array = .{ .ctx = null };
+    defer if (router_logits.ctx != null) {
+        _ = mlx.mlx_array_free(router_logits);
+    };
+    if (frozen == null) {
+        router_logits = if (router_override) |given| blk: {
+            var owned = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&owned, given));
+            break :blk owned;
+        } else try self.moeRouterLogits(router_x, mw);
+        if (control == .diverse) try maskExperts(self, &router_logits, control.diverse);
+    }
 
     // Top-K + softmax/renormalize as a single fused kernel (when compiled).
     // At decode and verify widths (1..8 rows) the shared-expert gate's logit rides the softmax
     // router kernel's idle simdgroups (`RouterMode.softmax_gate`), eliminating 1 matmul/layer.
     const gate_fold: ?RouterGate = blk: {
         if (router_override != null or skip_shared or mw.shared_gate_vec.ctx == null) break :blk null;
+        if (control == .frozen or control == .diverse) break :blk null;
         if (qwen4Standin().moe_shared or qwen4Standin().moe_router) break :blk null;
         const lsh = mlx.getShape(router_logits);
         var rows: usize = 1;
@@ -374,7 +414,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         if (rows == 0 or rows > 8 or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
-    const routed = try self.computeMoeRouting(router_logits, gate_fold);
+    const routed: RoutingOut = if (frozen) |f| try retainRouting(f) else try self.computeMoeRouting(router_logits, gate_fold);
     defer if (routed.gate_logit.ctx != null) {
         _ = mlx.mlx_array_free(routed.gate_logit);
     };
@@ -388,7 +428,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     defer _ = mlx.mlx_array_free(inds);
     var norm_scores = routed.norm_scores;
     defer _ = mlx.mlx_array_free(norm_scores);
-    if (qwen4Standin().moe_router) {
+    if (frozen == null and qwen4Standin().moe_router) {
         // Diagnostic: fixed experts 0..K-1, uniform scores (routing off the critical path).
         const ish = mlx.getShape(inds);
         const k: c_int = ish[ish.len - 1];
@@ -420,7 +460,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // MoE layer, which then promotes every weight on read for the rest of
     // the forward — a whole-model slowdown that shows up only as a
     // `[dtype-trace] residual widened` line.
-    if (mlx.mlx_array_dtype(norm_scores) != mlx.mlx_array_dtype(expert_x)) {
+    if (frozen == null and mlx.mlx_array_dtype(norm_scores) != mlx.mlx_array_dtype(expert_x)) {
         var cast_scores = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&cast_scores, norm_scores, mlx.mlx_array_dtype(expert_x), self.s));
         _ = mlx.mlx_array_free(norm_scores);
@@ -429,7 +469,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
 
     // A per-expert routing scale (ModelOpt NVFP4: each expert's up x down `weight_scale_2`) multiplies the
     // selected experts' weights; it stays outside the compiled router (per-layer weights).
-    if (mw.per_expert_scale) |pes| {
+    if (mw.per_expert_scale) |pes| if (frozen == null) {
         var selected_scales = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(selected_scales);
         try mlx.check(mlx.mlx_take(&selected_scales, pes, inds, self.s));
@@ -437,6 +477,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         try mlx.check(mlx.mlx_multiply(&scaled_scores, norm_scores, selected_scales, self.s));
         _ = mlx.mlx_array_free(norm_scores);
         norm_scores = scaled_scores;
+    };
+    if (control == .capture) {
+        try mlx.check(mlx.mlx_array_set(&control.capture.inds, inds));
+        try mlx.check(mlx.mlx_array_set(&control.capture.norm_scores, norm_scores));
     }
 
     // The outside quant plugin's banks, where it loaded the block's.
@@ -1332,7 +1376,34 @@ pub fn scaleExperts(self: *const Trunk, out: *mlx.mlx_array, scale: mlx.mlx_arra
 
 /// Apply the compiled MoE routing closure if available, else fall back.
 /// Returns owned `inds` + `norm_scores` — caller must free both.
-pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
+/// `routing`'s arrays shared by refcount, as `computeMoeRouting` hands them out.
+fn retainRouting(routing_in: MoeRouting) !RoutingOut {
+    var inds = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(inds);
+    try mlx.check(mlx.mlx_array_set(&inds, routing_in.inds));
+    var norm_scores = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(norm_scores);
+    try mlx.check(mlx.mlx_array_set(&norm_scores, routing_in.norm_scores));
+    return .{ .inds = inds, .norm_scores = norm_scores };
+}
+
+/// `logits` with the experts `taken` names pushed to a finite floor the top-k never picks, so the next pick is the K
+/// best of the rest; unchanged when fewer than K others remain.
+fn maskExperts(self: *const Trunk, logits: *mlx.mlx_array, taken: mlx.mlx_array) !void {
+    const k: usize = self.config.num_experts_per_tok;
+    const lsh = mlx.getShape(logits.*);
+    if (@as(usize, @intCast(lsh[lsh.len - 1])) < 2 * k) return;
+    const dt = mlx.mlx_array_dtype(logits.*);
+    const floor = try scalarOf(if (dt == .float16) -6.0e4 else -1.0e9, dt, self.s);
+    defer _ = mlx.mlx_array_free(floor);
+    var masked = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(masked);
+    try mlx.check(mlx.mlx_put_along_axis(&masked, logits.*, taken, floor, -1, self.s));
+    _ = mlx.mlx_array_free(logits.*);
+    logits.* = masked;
+}
+
+pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !RoutingOut {
     const k: c_int = @intCast(self.config.num_experts_per_tok);
     if (try moeRouterTopK(
         self.s,
@@ -1369,7 +1440,7 @@ pub fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate:
 /// Reference implementation of the MoE routing chain (used both as fallback
 /// and as the body the compiled closure traces). Returns owned `inds` +
 /// `norm_scores` arrays — caller must free both.
-pub fn moeRoutingUncompiled(self: *const Trunk, router_logits: mlx.mlx_array, k: c_int) !MoeRouting {
+pub fn moeRoutingUncompiled(self: *const Trunk, router_logits: mlx.mlx_array, k: c_int) !RoutingOut {
     return moeRoutingChain(router_logits, k, self.s);
 }
 
@@ -1438,4 +1509,52 @@ test "qwen4MoeRowsArm: accepts merged multi-slot verify shapes up to 8 rows" {
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, true));
     gather_qmv_rows.moe_rows_fused_override = false;
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, false));
+}
+
+test "qwen4 moe maskExperts: the next top-k is the K best experts the first pick left out; with fewer than 2K experts nothing moves" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var trunk: Trunk = undefined;
+    trunk.s = s;
+    trunk.config = .{};
+    trunk.config.num_experts_per_tok = 2;
+    const data = [_]f32{ 0.1, 3, -1, 2, 5, 0.5, 4, 1, 2, 0, -2, 3 };
+    const want = [2][2]u32{ .{ 3, 5 }, .{ 1, 2 } };
+    for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
+        const raw = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 2, 6 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(raw);
+        var logits = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_astype(&logits, raw, dt, s));
+        const first = try moeRoutingChain(logits, 2, s);
+        defer _ = mlx.mlx_array_free(first.inds);
+        defer _ = mlx.mlx_array_free(first.norm_scores);
+        try maskExperts(&trunk, &logits, first.inds);
+        const second = try moeRoutingChain(logits, 2, s);
+        defer _ = mlx.mlx_array_free(second.inds);
+        defer _ = mlx.mlx_array_free(second.norm_scores);
+        var picked = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(picked);
+        try mlx.check(mlx.mlx_sort_axis(&picked, second.inds, -1, s));
+        var as_u32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(as_u32);
+        try mlx.check(mlx.mlx_astype(&as_u32, picked, .uint32, s));
+        try mlx.check(mlx.mlx_array_eval(as_u32));
+        const got = mlx.mlx_array_data_uint32(as_u32).?[0..4];
+        try t.expectEqualSlices(u32, &want[0], got[0..2]);
+        try t.expectEqualSlices(u32, &want[1], got[2..4]);
+    }
+    // Three experts at top-2: no full second pick exists, so the logits stay as they are.
+    const raw = mlx.mlx_array_new_data(&data, &[_]c_int{ 1, 4, 3 }, 3, .float32);
+    var logits = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&logits, raw));
+    defer _ = mlx.mlx_array_free(logits);
+    const first = try moeRoutingChain(logits, 2, s);
+    defer _ = mlx.mlx_array_free(first.inds);
+    defer _ = mlx.mlx_array_free(first.norm_scores);
+    const before = logits.ctx;
+    try maskExperts(&trunk, &logits, first.inds);
+    try t.expectEqual(before, logits.ctx);
+    _ = mlx.mlx_array_free(raw);
 }

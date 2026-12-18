@@ -48,8 +48,9 @@ pub const Api = struct {
     /// A decision pass on a model that scores on its own trunk (`Facts.decisions`), inference thread: the next-token
     /// logits of every prompt `prefix ++ suffix` at the candidate ids, row-major into `out`; a prefix is kept as a
     /// snapshot (none: a kept one the suffixes begin with serves them). With images, the prefix's are encoded first.
-    /// `cached` gets the prefix tokens read from a snapshot.
-    decision_score: *const fn (*LoadedModel, []const u32, []const []const u32, []const u32, []f32, ?*const DecisionVision, *u64) Err,
+    /// `loop_mode` names the trunk's decision loop (null: the server's). `cached` gets the prefix tokens read from a
+    /// snapshot.
+    decision_score: *const fn (*LoadedModel, []const u32, []const []const u32, []const u32, []f32, ?*const DecisionVision, ?[]const u8, *u64) Err,
     compute_embeddings: *const fn (*Scheduler, *requests.EmbedRequest, *[][]f32) Err,
     encode_vision: *const fn (*Scheduler, *requests.VisionEncodeRequest, *mlx.mlx_array) Err,
     export_cache: *const fn (*Scheduler, *requests.CacheExportRequest) Err,
@@ -319,9 +320,9 @@ pub fn runGeneration(sch: *Scheduler, req: *requests.GenRequest) !void {
 }
 
 /// See `Api.decision_score`; returns the prefix tokens read from a snapshot.
-pub fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision: ?*const DecisionVision) !u64 {
+pub fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision: ?*const DecisionVision, loop_mode: ?[]const u8) !u64 {
     var cached: u64 = 0;
-    try err_name.check(api().decision_score(lm, prefix, suffixes, cand_ids, out, vision, &cached));
+    try err_name.check(api().decision_score(lm, prefix, suffixes, cand_ids, out, vision, loop_mode, &cached));
     return cached;
 }
 

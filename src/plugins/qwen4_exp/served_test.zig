@@ -1034,3 +1034,203 @@ test "qwen4_exp served: dense BF16 language_model.model.mtp head requantizes to 
     try testing.expect(out.logits.ctx != null);
     try mlx.check(mlx.mlx_array_eval(out.logits));
 }
+
+/// Every value of `arr` finite.
+fn allFinite(arr: Array) !bool {
+    const vals = try @import("../../sdk/testing/parity.zig").qwen4ReadF32(testing.allocator, arr, mlx.gpuStream());
+    defer testing.allocator.free(vals);
+    for (vals) |v| if (!std.math.isFinite(v)) return false;
+    return true;
+}
+
+/// One fresh slot's logits through `spec`'s decision loop, evaluated.
+fn loopLogits(p: *Pair, toks: []const Array, spec: []const u8) !Array {
+    const trunk = p.served.qwen4Trunk().?;
+    var slot: Slot = undefined;
+    try slot.init(trunk.config.num_hidden_layers);
+    defer slot.deinit(&p.served);
+    const ctxs = [_]*ForwardCtx{&slot.ctx};
+    const out = try trunk.forwardQwen4PrefillRowsLogitsWithLoop(toks, &ctxs, null, @import("decision_loop.zig").parse(spec).?);
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+test "qwen4_exp served: a MoE call on the routing it recorded is the trained call; routing around it moves the output" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const mw = &trunk.moe_layers[1].mlp.moe;
+    const s = mlx.gpuStream();
+    // 12 rows: past the widths whose shared-expert gate folds into the router.
+    const rows = 12;
+    const hidden: c_int = @intCast(trunk.config.hidden_size);
+    const buf = try testing.allocator.alloc(f32, @intCast(rows * hidden));
+    defer testing.allocator.free(buf);
+    var prng = std.Random.DefaultPrng.init(0x10b);
+    for (buf) |*v| v.* = prng.random().floatNorm(f32);
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, rows, hidden }, 3, .float32)), .bfloat16);
+
+    const trained = try g.adopt(try trunk.moeMLP(x, mw));
+    var route: @TypeOf(trunk.*).MoeRouting = .{};
+    defer route.deinit();
+    const captured = try g.adopt(try trunk.moeMLPWithControl(x, mw, .{ .capture = &route }, false));
+    try testing.expectEqualSlices(c_int, &.{ 1, rows, @intCast(trunk.config.num_experts_per_tok) }, mlx.getShape(route.inds));
+    const frozen = try g.adopt(try trunk.moeMLPWithControl(x, mw, .{ .frozen = route }, false));
+    const diverse = try g.adopt(try trunk.moeMLPWithControl(x, mw, .{ .diverse = route.inds }, false));
+    try testing.expectEqual(@as(f32, 0), try maxDiff(trained, captured, s));
+    try testing.expectEqual(@as(f32, 0), try maxDiff(trained, frozen, s));
+    try testing.expect(try maxDiff(trained, diverse, s) > 1e-3);
+    try testing.expect(try allFinite(diverse));
+}
+
+test "qwen4_exp served: decision loops leave each row's band state as one pass, keep rows apart and move the logits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const decision_loop = @import("decision_loop.zig");
+    const qsaHistoryRows = @import("qsa/checkpoint.zig").qsaHistoryRows;
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    const n_layers = trunk.config.num_hidden_layers;
+    const s = mlx.gpuStream();
+    // Two ragged rows, the first past the 8-token QSA budget.
+    const seqs = [_][]const i32{ &.{ 5, 11, 17, 23, 29, 35, 41, 47, 53, 59, 65 }, &.{ 3, 9, 15, 21, 27, 33 } };
+    var toks: [2]Array = undefined;
+    for (seqs, &toks) |ids, *a| a.* = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
+    defer for (toks) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var plain: [2]Slot = undefined;
+    for (&plain) |*sl| try sl.init(n_layers);
+    defer for (&plain) |*sl| sl.deinit(&p.served);
+    const plain_ctxs = [_]*ForwardCtx{ &plain[0].ctx, &plain[1].ctx };
+    const plain_logits = try trunk.forwardQwen4PrefillRowsLogits(&toks, &plain_ctxs, null);
+    defer _ = mlx.mlx_array_free(plain_logits);
+
+    // Layers 0-1 (GDN, QSA) ahead of the PLE layer, and layer 3 (QSA) as the trunk's last; both as two bands.
+    for ([_][]const u8{
+        "block_ode:start=0:end=2",                   "block_cont:start=0:end=2",            "layer_frozen:start=0:end=2",              "moe_diverse:start=0:end=2",
+        "block_ode:start=3:end=4",                   "layer_frozen:start=3:end=4",          "moe_diverse:start=3:end=4:skip_shared=1", "moe_free:start=0:end=2",
+        "moe_free:start=3:end=4:skip_shared=1",      "block_ode:bands=0..2,3..4",           "block_cont:start=0:end=2:diverse=1",      "layer_diverse:start=0:end=2",
+        "layer_diverse:start=3:end=4:skip_shared=1", "moe_diverse:start=0:end=2:beta=0.5",  "layer_frozen:bands=0..2,3..4:beta=0.5",   "block_cont:bands=0..2,3..4:beta=0.5:diverse=1",
+        "hybrid_qsa_moe:start=0:end=2",              "layer_frozen:start=0:end=2:eta=0.30",
+    }) |spec| {
+        const cfg = decision_loop.parse(spec).?;
+        var joint: [2]Slot = undefined;
+        for (&joint) |*sl| try sl.init(n_layers);
+        defer for (&joint) |*sl| sl.deinit(&p.served);
+        const ctxs = [_]*ForwardCtx{ &joint[0].ctx, &joint[1].ctx };
+        const logits = try trunk.forwardQwen4PrefillRowsLogitsWithLoop(&toks, &ctxs, null, cfg);
+        defer _ = mlx.mlx_array_free(logits);
+        try testing.expect(try allFinite(logits));
+        try testing.expect(try maxDiff(plain_logits, logits, s) > 1e-3);
+        const vocab = mlx.getShape(logits)[2];
+        for (seqs, 0..) |ids, i| {
+            // The row advanced once, and every band layer holds one pass's KV and key history, as the plain pass's.
+            try testing.expectEqual(ids.len, joint[i].off);
+            for (0..n_layers) |l| {
+                try testing.expectEqual(plain[i].kv.entries[l].offset, joint[i].kv.entries[l].offset);
+                try testing.expectEqual(qsaHistoryRows(&plain[i].ssm[l]), qsaHistoryRows(&joint[i].ssm[l]));
+            }
+            // The row alone through the same loop reads as it did beside the other row.
+            var solo: Slot = undefined;
+            try solo.init(n_layers);
+            defer solo.deinit(&p.served);
+            const one = [_]*ForwardCtx{&solo.ctx};
+            const solo_logits = try trunk.forwardQwen4PrefillRowsLogitsWithLoop(toks[i .. i + 1], &one, null, cfg);
+            defer _ = mlx.mlx_array_free(solo_logits);
+            var row = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row);
+            const r: c_int = @intCast(i);
+            try mlx.check(mlx.mlx_slice(&row, logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, s));
+            try testing.expect(try maxDiff(solo_logits, row, s) <= 0.125);
+        }
+    }
+}
+
+test "qwen4_exp served: moe_free's second MoE pass routes apart from moe_diverse's, honors skip_shared and frees what it takes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const mlxSettledActiveBytes = @import("../../sdk/testing/parity.zig").mlxSettledActiveBytes;
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    // Masking pass 1's K experts leaves K others to route to only on a layer with 2K.
+    try testing.expect(trunk.config.num_experts >= 2 * trunk.config.num_experts_per_tok);
+    const s = mlx.gpuStream();
+    const ids = [_]i32{ 5, 11, 17, 23, 29, 35, 41, 47, 53, 59, 65 };
+    const toks = [_]Array{mlx.mlx_array_new_data(&ids, &[_]c_int{ 1, ids.len }, 2, .int32)};
+    defer _ = mlx.mlx_array_free(toks[0]);
+
+    const free = try loopLogits(p, &toks, "moe_free:start=0:end=2");
+    defer _ = mlx.mlx_array_free(free);
+    const diverse = try loopLogits(p, &toks, "moe_diverse:start=0:end=2");
+    defer _ = mlx.mlx_array_free(diverse);
+    const free_unshared = try loopLogits(p, &toks, "moe_free:start=0:end=2:skip_shared=1");
+    defer _ = mlx.mlx_array_free(free_unshared);
+    try testing.expect(try allFinite(free));
+    try testing.expect(try maxDiff(free, diverse, s) > 1e-3);
+    try testing.expect(try maxDiff(free, free_unshared, s) > 1e-3);
+
+    // A warm run hands back every Metal byte it took.
+    const base = mlxSettledActiveBytes(s);
+    const again = try loopLogits(p, &toks, "moe_free:start=0:end=2");
+    _ = mlx.mlx_array_free(again);
+    try testing.expectEqual(base, mlxSettledActiveBytes(s));
+}
+
+test "qwen4_exp served: a second band, a beta exit and pass 2 routed around pass 1 each move the logits and free what they take" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const mlxSettledActiveBytes = @import("../../sdk/testing/parity.zig").mlxSettledActiveBytes;
+    const p = try Pair.open(.q4, 1682);
+    defer p.close();
+    const trunk = p.served.qwen4Trunk().?;
+    // Masking pass 1's K experts leaves K others to route to only on a layer with 2K.
+    try testing.expect(trunk.config.num_experts >= 2 * trunk.config.num_experts_per_tok);
+    const s = mlx.gpuStream();
+    const ids = [_]i32{ 5, 11, 17, 23, 29, 35, 41, 47, 53, 59, 65 };
+    const toks = [_]Array{mlx.mlx_array_new_data(&ids, &[_]c_int{ 1, ids.len }, 2, .int32)};
+    defer _ = mlx.mlx_array_free(toks[0]);
+
+    // Each arm beside the arm it extends: one band of the two, beta 1, pass 2 routed as trained or frozen.
+    const arms = [_][2][]const u8{
+        .{ "block_ode:bands=0..2,3..4", "block_ode:start=0:end=2" },
+        .{ "block_ode:bands=0..2,3..4", "block_ode:start=3:end=4" },
+        .{ "block_cont:start=0:end=2:beta=0.5", "block_cont:start=0:end=2" },
+        .{ "layer_frozen:start=0:end=2:beta=0.5", "layer_frozen:start=0:end=2" },
+        .{ "moe_diverse:start=0:end=2:beta=0.5", "moe_diverse:start=0:end=2" },
+        .{ "block_cont:start=0:end=2:diverse=1", "block_cont:start=0:end=2" },
+        .{ "block_ode:bands=0..2,3..4:diverse=1", "block_ode:bands=0..2,3..4" },
+        .{ "layer_diverse:start=0:end=2", "layer_frozen:start=0:end=2" },
+        .{ "hybrid_qsa_moe:start=0:end=2", "moe_diverse:start=0:end=2" },
+        .{ "hybrid_qsa_moe:start=0:end=2", "layer_frozen:start=0:end=2:eta=0.30" },
+        .{ "layer_frozen:start=0:end=2:eta=0.30", "layer_frozen:start=0:end=2" },
+    };
+    for (arms) |arm| {
+        const moved = try loopLogits(p, &toks, arm[0]);
+        defer _ = mlx.mlx_array_free(moved);
+        const base = try loopLogits(p, &toks, arm[1]);
+        defer _ = mlx.mlx_array_free(base);
+        try testing.expect(try allFinite(moved));
+        try testing.expect(try maxDiff(moved, base, s) > 1e-3);
+    }
+
+    // A warm run of each new piece hands back every Metal byte it took.
+    const warm = [_][]const u8{
+        "block_cont:bands=0..2,3..4:beta=0.5:diverse=1",
+        "layer_diverse:bands=0..2,3..4:beta=0.5",
+        "hybrid_qsa_moe:start=0:end=2",
+        "layer_frozen:start=0:end=2:eta=0.30",
+    };
+    for (warm) |spec| _ = mlx.mlx_array_free(try loopLogits(p, &toks, spec));
+    const settled = mlxSettledActiveBytes(s);
+    for (warm) |spec| _ = mlx.mlx_array_free(try loopLogits(p, &toks, spec));
+    try testing.expectEqual(settled, mlxSettledActiveBytes(s));
+}

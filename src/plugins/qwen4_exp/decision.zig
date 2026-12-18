@@ -6,6 +6,9 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const env = @import("../../env.zig");
+const log = @import("../../sdk/util/log.zig");
+const decision_loop = @import("decision_loop.zig");
 const media_progress = @import("../../sdk/media/progress.zig");
 const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const kv_mod = @import("../../engines/mlx/kv/cache.zig");
@@ -131,8 +134,10 @@ fn lruVictim(entries: []const DecisionPrefixCache.Entry) usize {
 /// for `cand_ids[j]`. A prefix (at least `MIN_CACHED_PREFIX` tokens) is kept as a snapshot; with none, the longest
 /// cached prefix every suffix begins with serves them, and nothing new is kept. A prefix with images (`media_hash`
 /// nonzero) brings their rows `vision_emb`, one per image token in it, and its M-RoPE table `[3 × prefix.len]`.
-/// Returns the prefix tokens read from a snapshot instead of prefilled.
-pub fn score(t: *Trunk, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision_emb: mlx.mlx_array, mrope_pos: ?[]const i32, mrope_delta: i32, media_hash: u64) !u64 {
+/// `loop_mode` (null: the process default) names a decision loop (`decision_loop.zig`); an adaptive one runs again
+/// only the prompts whose plain pass left a small top-2 margin. Returns the prefix tokens read from a snapshot instead
+/// of prefilled.
+pub fn score(t: *Trunk, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision_emb: mlx.mlx_array, mrope_pos: ?[]const i32, mrope_delta: i32, media_hash: u64, loop_mode: ?[]const u8) !u64 {
     const k = cand_ids.len;
     if (suffixes.len == 0 or k == 0 or out.len != suffixes.len * k) return error.DecisionShape;
     if (prefix.len > 0 and prefix.len < MIN_CACHED_PREFIX) return error.DecisionShape;
@@ -176,16 +181,49 @@ pub fn score(t: *Trunk, prefix: []const u32, suffixes: []const []const u32, cand
         break :blk cache.touch(e);
     };
 
+    const loop_cfg = decision_loop.parse(loop_mode orelse env.span(.MLX_SERVE_DECISION_LOOP) orelse "");
+    const adaptive = if (loop_cfg) |lc| lc.adaptive else false;
+    if (loop_cfg) |lc| {
+        var band2_buf: [48]u8 = undefined;
+        const band2 = if (lc.band2) |b| std.fmt.bufPrint(&band2_buf, " and {d}..{d}", .{ b.start, b.end }) catch "" else "";
+        log.info("[decision-loop] {s}: layers {d}..{d}{s}, eta {d:.2}, beta {d:.2}, diverse {}, skip_shared {}, adaptive {}, {d} prompt(s)\n", .{ @tagName(lc.mode), lc.band_start, lc.band_end, band2, lc.eta, lc.beta, lc.diverse, lc.skip_shared_pass2, lc.adaptive, suffixes.len });
+    }
     const tails = try a.alloc(usize, suffixes.len);
     defer a.free(tails);
     for (suffixes, tails) |s, *tl| tl.* = @min(s.len - skip, ROW_MAX_TAIL);
+    var looped: usize = 0;
     var waves = WaveIter{ .tails = tails };
     while (waves.next()) |w| {
-        try runWave(t, snap, skip, suffixes[w.start..w.end], cand_ids, out[w.start * k .. w.end * k]);
+        const rows = suffixes[w.start..w.end];
+        const wave_out = out[w.start * k .. w.end * k];
+        try runWave(t, snap, skip, rows, cand_ids, wave_out, if (adaptive) null else loop_cfg);
+        if (adaptive) looped += try reloopUncertain(t, snap, skip, rows, cand_ids, wave_out, loop_cfg.?);
         // Chat gets its turn between waves, as between a media job's steps.
         if (media_progress.genYield().*) |y| y.step(y.ctx);
     }
+    if (adaptive) log.info("[decision-loop] adaptive: {d}/{d} prompt(s) looped\n", .{ looped, suffixes.len });
     return cached;
+}
+
+/// The prompts of `rows` whose candidate logits in `out` have a top-2 option margin under `lc`'s (each option over
+/// its bare and spaced ids, `needsAdaptiveLoop`), run again under the loop, their rows of `out` replaced. Returns how
+/// many ran again.
+fn reloopUncertain(t: *Trunk, snap: ?*const Snap, skip: usize, rows: []const []const u32, cand_ids: []const u32, out: []f32, lc: decision_loop.DecisionLoopConfig) !usize {
+    const k = cand_ids.len;
+    var picked: [WAVE_MAX_ROWS]usize = undefined;
+    var prompts: [WAVE_MAX_ROWS][]const u32 = undefined;
+    var m: usize = 0;
+    for (rows, 0..) |row, i| if (decision_loop.needsAdaptiveLoop(out[i * k .. (i + 1) * k], cand_ids, lc.margin_threshold)) {
+        picked[m] = i;
+        prompts[m] = row;
+        m += 1;
+    };
+    if (m == 0) return 0;
+    const again = try t.allocator.alloc(f32, m * k);
+    defer t.allocator.free(again);
+    try runWave(t, snap, skip, prompts[0..m], cand_ids, again, lc);
+    for (picked[0..m], 0..) |i, j| @memcpy(out[i * k .. (i + 1) * k], again[j * k .. (j + 1) * k]);
+    return m;
 }
 
 /// The prefix's state after `tokens`, prefilled from `base` (a cached prefix of them) or from nothing, with `media`'s
@@ -327,7 +365,7 @@ const Branch = struct {
 /// `rows` past their first `skip` tokens, from `snap`, in one batched forward (each lead past `ROW_MAX_TAIL`
 /// prefilled alone first), their candidate logits read in one sync. Past a prefix with images, a row's positions
 /// follow its table's delta, and its pooled QSA keys over the prefix the table itself.
-fn runWave(t: *Trunk, snap: ?*const Snap, skip: usize, rows: []const []const u32, cand_ids: []const u32, out: []f32) !void {
+fn runWave(t: *Trunk, snap: ?*const Snap, skip: usize, rows: []const []const u32, cand_ids: []const u32, out: []f32, loop_cfg: ?decision_loop.DecisionLoopConfig) !void {
     const n = rows.len;
     const branches = try t.allocator.alloc(Branch, n);
     defer t.allocator.free(branches);
@@ -356,7 +394,7 @@ fn runWave(t: *Trunk, snap: ?*const Snap, skip: usize, rows: []const []const u32
         built += 1;
         ptrs[i] = &b.ctx;
     }
-    const logits = try t.forwardQwen4PrefillRowsLogits(toks[0..n], ptrs[0..n], cand_ids);
+    const logits = try t.forwardQwen4PrefillRowsLogitsWithLoop(toks[0..n], ptrs[0..n], cand_ids, loop_cfg);
     defer _ = mlx.mlx_array_free(logits);
     var f32s = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f32s);

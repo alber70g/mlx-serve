@@ -1666,3 +1666,84 @@ test "KVCache: two-segment shared-prefix update, truncate, snapshot, trimmedCopy
     try testing.expect(!split.entries[0].initialized);
     try testing.expectEqual(@as(usize, 0), split.entries[0].prefix_len);
 }
+
+test "KVCache.truncateLayer: a split-prefix layer rewinds to its shared prefix; step and the other layers stay" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const expectLayerEq = struct {
+        fn run(a: *KVCache, b: *KVCache, layer: u32, st: mlx.mlx_stream) !void {
+            var av = try a.denseView(layer, st);
+            defer av.deinit();
+            var bv = try b.denseView(layer, st);
+            defer bv.deinit();
+            try testing.expectEqualSlices(c_int, mlx.getShape(bv.k), mlx.getShape(av.k));
+            for ([_][2]mlx.mlx_array{ .{ av.k, bv.k }, .{ av.v, bv.v } }) |pair| {
+                var eq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(eq);
+                try mlx.check(mlx.mlx_array_equal(&eq, pair[0], pair[1], false, st));
+                var same = false;
+                try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+                try testing.expect(same);
+            }
+        }
+    }.run;
+    const prefix: usize = 40;
+    var donor = try KVCache.init(testing.allocator, 2);
+    defer donor.deinit();
+    const k_pre = try kvAppendPacked(1, @intCast(prefix), 11, s);
+    defer _ = mlx.mlx_array_free(k_pre);
+    const v_pre = try kvAppendPacked(1, @intCast(prefix), 12, s);
+    defer _ = mlx.mlx_array_free(v_pre);
+    for (0..2) |l| {
+        var dv = try donor.update(@intCast(l), k_pre, v_pre, s, 0);
+        dv.deinit();
+    }
+    donor.evalState();
+    const donor_k = @intFromPtr(mlx.mlx_array_data_bfloat16(donor.entries[0].keys).?);
+    const donor_v = @intFromPtr(mlx.mlx_array_data_bfloat16(donor.entries[0].values).?);
+    var snap = try donor.snapshot();
+    defer snap.deinit();
+
+    // A decision branch's cache: the prefix restored, frozen read-only on the first write.
+    var kv = try KVCache.init(testing.allocator, 2);
+    defer kv.deinit();
+    kv.split_prefix_enabled = true;
+    kv.min_split_prefix = 1;
+    try kv.restore(&snap);
+    const k_a = try kvAppendPacked(1, 7, 21, s);
+    defer _ = mlx.mlx_array_free(k_a);
+    const v_a = try kvAppendPacked(1, 7, 22, s);
+    defer _ = mlx.mlx_array_free(v_a);
+    for (0..2) |l| {
+        var sv = try kv.update(@intCast(l), k_a, v_a, s, 0);
+        sv.deinit();
+    }
+    const step = kv.step;
+
+    try kv.truncateLayer(0, prefix, s);
+    try testing.expectEqual(prefix, kv.entries[0].offset);
+    try testing.expectEqual(prefix, kv.entries[0].prefix_len);
+    try testing.expectEqual(donor_k, @intFromPtr(mlx.mlx_array_data_bfloat16(kv.entries[0].prefix_keys).?));
+    try testing.expectEqual(donor_v, @intFromPtr(mlx.mlx_array_data_bfloat16(kv.entries[0].prefix_values).?));
+    try testing.expectEqual(prefix + 7, kv.entries[1].offset);
+    try testing.expectEqual(step, kv.step);
+
+    // Layer 0 rewritten reads as the prefix and the new rows; layer 1 still holds the first rows.
+    const k_b = try kvAppendPacked(1, 5, 31, s);
+    defer _ = mlx.mlx_array_free(k_b);
+    const v_b = try kvAppendPacked(1, 5, 32, s);
+    defer _ = mlx.mlx_array_free(v_b);
+    {
+        var sv = try kv.update(0, k_b, v_b, s, 0);
+        sv.deinit();
+    }
+    var ref = try KVCache.init(testing.allocator, 2);
+    defer ref.deinit();
+    try ref.restore(&snap);
+    for ([_]mlx.mlx_array{ k_b, k_a }, [_]mlx.mlx_array{ v_b, v_a }, 0..) |k, v, l| {
+        var rv = try ref.update(@intCast(l), k, v, s, 0);
+        rv.deinit();
+    }
+    try expectLayerEq(&kv, &ref, 0, s);
+    try expectLayerEq(&kv, &ref, 1, s);
+}
